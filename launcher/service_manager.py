@@ -16,16 +16,16 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 from pathlib import Path
-
-from launcher.frontend_handler import FrontendHandler
-from launcher.browser_setup import ensure_playwright_browser_path
-from launcher.process_utils import kill_process_tree, kill_by_port, check_port
-from launcher.frozen_detect import is_frozen
 from typing import Optional
 
+from launcher.browser_setup import ensure_playwright_browser_path
+from launcher.config_store import preserve_geetest_env
+from launcher.frontend_handler import FrontendHandler
+from launcher.frozen_detect import is_frozen
+from launcher.process_utils import check_port, kill_by_port, kill_process_tree
 
 # 本地启动器生成 .env 时统一写入的 Redis 连接池参数。
 _REDIS_POOL_ENV = (
@@ -213,6 +213,8 @@ class ServiceManager:
         
         for service_name, env_content in env_map.items():
             env_path = self.project_root / service_name / ".env"
+            if service_name == "backend-web":
+                env_content = preserve_geetest_env(env_path, env_content)
             env_path.write_text(env_content, encoding="utf-8")
     
     def start_python_service(self, name: str, service_dir: str) -> bool:
@@ -373,6 +375,7 @@ class ServiceManager:
         self.generate_env_files(config)
         
         results = {}
+        backend_ready = False
         
         # 启动3个Python后端服务，按依赖顺序启动
         services = [
@@ -382,32 +385,33 @@ class ServiceManager:
         ]
         
         for name, service_dir, port in services:
-            results[name] = self.start_python_service(name, service_dir)
-            
-            if not results[name]:
-                # 启动失败，跳过等待
+            if name != "backend-web" and not backend_ready:
+                results[name] = False
+                self._service_errors[name] = "Backend-Web 尚未就绪，未启动此服务；请查看 Backend 日志"
                 continue
-            
-            # 等待服务健康检查通过（最多等待 30 秒）
+            results[name] = self.start_python_service(name, service_dir)
+            if not results[name]:
+                continue
+
             health_url = f"http://127.0.0.1:{port}/health"
-            max_wait = 30
-            waited = 0
-            interval = 0.5
-            
-            while waited < max_wait:
+            # Backend-Web 完成表结构初始化后才开始响应 /health，大表首次建索引需要较长时间。
+            deadline = time.monotonic() + (300 if name == "backend-web" else 30)
+            ready = False
+            process = self._processes[name]
+            while time.monotonic() < deadline and process.poll() is None:
                 try:
-                    req = urllib.request.Request(health_url, method='GET')
-                    with urllib.request.urlopen(req, timeout=2) as resp:
+                    with urllib.request.urlopen(health_url, timeout=2) as resp:
                         if resp.status == 200:
+                            ready = True
                             break
                 except (urllib.error.URLError, OSError):
                     pass
-                time.sleep(interval)
-                waited += interval
-            
-            if waited >= max_wait:
-                # 超时但进程还在运行，记录警告但继续
-                pass
+                time.sleep(0.5)
+            if name == "backend-web":
+                backend_ready = ready
+                results[name] = ready
+                if not ready:
+                    self._service_errors[name] = "Backend-Web 退出或健康检查超时，请查看 Backend 日志确认数据库初始化状态"
         
         # 启动前端静态服务
         results["frontend"] = self.start_frontend_server(9000)

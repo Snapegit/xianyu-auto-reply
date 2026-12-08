@@ -2,8 +2,8 @@
 # 单阶段构建，直接使用Python源码
 #
 # 体积优化说明（详见 PR 描述）：
-#   1. 系统基础包层与 backend-web / websocket 保持完全一致，三个镜像可以复用同一层；
-#   2. gcc / libc6-dev 只在 pip 安装期间存在，同层安装并卸载，不会残留在镜像里；
+#   1. 浏览器操作委托给 WebSocket 服务，镜像只安装 Scheduler 的系统依赖。
+#   2. gcc / libc6-dev 只在 pip 安装期间存在，同层安装并卸载。
 #   3. 每层结束清理 apt lists 与缓存。
 
 # 基础镜像走 docker.io 官方名（由 buildx 的 buildkitd 镜像加速配置拉取，见流水线 BUILDKIT 配置）
@@ -12,7 +12,6 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ENV PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.playwright.dev
 
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app
@@ -28,7 +27,6 @@ WORKDIR /app
 # 系统基础包：三个服务保持完全一致的命令，这层才能跨镜像复用
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl ca-certificates \
-        fonts-dejavu-core fonts-liberation \
         libatomic1 \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*

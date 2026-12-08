@@ -66,7 +66,7 @@ echo ""
 generate_env() {
     if [ -f "$ENV_FILE" ]; then
         # 只补齐缺失项，保留已有网段、代理地址和用户信任配置。
-        for proxy_setting in 'XIANYU_NETWORK_SUBNET=172.30.56.0/24' 'FRONTEND_IPV4_ADDRESS=172.30.56.10' 'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,${FRONTEND_IPV4_ADDRESS}/32'; do
+        for proxy_setting in 'FRONTEND_BIND_ADDRESS=0.0.0.0' 'XIANYU_NETWORK_SUBNET=172.30.56.0/24' 'FRONTEND_IPV4_ADDRESS=172.30.56.10' 'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,${FRONTEND_IPV4_ADDRESS}/32'; do
             proxy_key=${proxy_setting%%=*}
             if ! grep -qE "^[[:space:]]*(export[[:space:]]+)?${proxy_key}[[:space:]]*=" "$ENV_FILE"; then
                 printf '\n%s\n' "$proxy_setting" >> "$ENV_FILE"
@@ -119,6 +119,8 @@ REDIS_STARTUP_RETRY_CAP_DELAY=10
 # 说明：JWT 密钥由数据库统一托管（首次启动自动生成并持久化），无需在此配置
 
 # 端口
+# 公网直连使用 0.0.0.0；仅走宿主机反代时改为 127.0.0.1。
+FRONTEND_BIND_ADDRESS=0.0.0.0
 FRONTEND_PORT=9000
 XIANYU_NETWORK_SUBNET=172.30.56.0/24
 FRONTEND_IPV4_ADDRESS=172.30.56.10
@@ -147,6 +149,8 @@ RATE_INTERVAL=20
 
 # 验证码并发数
 MAX_CAPTCHA_CONCURRENT=3
+
+# 极验滑动验证码可选配置见 backend-web/.env.example，未填写沿用默认值。
 ENVEOF
     echo -e "${GREEN}✓ 已生成 .env 文件，如需修改请编辑后重新运行${NC}"
     echo ""
@@ -191,7 +195,7 @@ build_images() {
     echo -e "${GREEN}✓ WebSocket 镜像构建完成${NC}"
     echo ""
 
-    echo -e "${CYAN}>>> 构建 Scheduler 镜像（含Playwright）...${NC}"
+    echo -e "${CYAN}>>> 构建 Scheduler 镜像...${NC}"
     $DC_CMD build scheduler
     echo -e "${GREEN}✓ Scheduler 镜像构建完成${NC}"
     echo ""
@@ -221,7 +225,7 @@ start_services() {
     frontend_port=$(grep -E '^FRONTEND_PORT=' "$ENV_FILE" | cut -d '=' -f2 | tr -d '\r')
     echo "  宿主机反代目标: http://127.0.0.1:${frontend_port:-9000}"
     echo "  后端 / WebSocket / Scheduler: 仅项目容器网络访问"
-    echo "  公网访问: 请通过宿主机 Nginx / 宝塔域名入口"
+    echo "  公网直连（需对外绑定并放行端口）: http://服务器公网IP:${frontend_port:-9000}"
     echo ""
     echo "默认账号: admin / admin123"
     echo ""

@@ -5,9 +5,10 @@ description = "闲鱼自动回复系统 - Scheduler服务"
 requires-python = ">=3.11"
 
 dependencies = [
+    "email-validator>=2.1.0",
     "fastapi>=0.104.0",
     "uvicorn[standard]>=0.24.0",
-    "sqlalchemy>=2.0.0",
+    "sqlalchemy[asyncio]>=2.0.0",
     "asyncmy>=0.2.9",
     "pymysql>=1.1.0",
     "pydantic>=2.5.0",
@@ -30,7 +31,6 @@ dependencies = [
     "python-jose[cryptography]==3.3.0",
     "passlib[bcrypt]==1.7.4",
     "bcrypt==5.0.0",
-    "playwright",
     "Pillow>=10.0.0",
     # 公共单品发布的图片/视频模块依赖，与网页后端保持一致。
     "pycryptodome>=3.19.0",

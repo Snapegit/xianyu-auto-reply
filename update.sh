@@ -196,6 +196,17 @@ services:
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
       - REFRESH_TOKEN_EXPIRE_MINUTES=${REFRESH_TOKEN_EXPIRE_MINUTES:-10080}
       - CORS_ORIGINS=*
+      - GEETEST_CAPTCHA_ID
+      - GEETEST_PRIVATE_KEY
+      - GEETEST_USER_ID
+      - GEETEST_CLIENT_TYPE
+      - GEETEST_API_URL
+      - GEETEST_REGISTER_URL
+      - GEETEST_VALIDATE_URL
+      - GEETEST_VERSION
+      - GEETEST_TIMEOUT
+      - GEETEST_STATUS_TTL_SECONDS
+      - GEETEST_SDK_URL
       - WEBSOCKET_SERVICE_URL=http://websocket:8090
       - SCHEDULER_SERVICE_URL=http://scheduler:8091
       - FRONTEND_SERVICE_URL=${FRONTEND_SERVICE_URL:-http://frontend:80}
@@ -379,8 +390,9 @@ services:
     restart: unless-stopped
     environment:
       - TZ=Asia/Shanghai
+      - FRONTEND_BIND_ADDRESS=${FRONTEND_BIND_ADDRESS:-0.0.0.0}
     ports:
-      - "127.0.0.1:${FRONTEND_PORT:-9000}:80"
+      - "${FRONTEND_BIND_ADDRESS:-0.0.0.0}:${FRONTEND_PORT:-9000}:80"
     networks:
       xianyu-network:
         ipv4_address: ${FRONTEND_IPV4_ADDRESS:-172.30.56.10}
@@ -445,6 +457,8 @@ REDIS_STARTUP_RETRY_CAP_DELAY=10
 # 说明：JWT 密钥由数据库统一托管（首次启动自动生成并持久化），无需在此配置
 
 # 端口配置
+# 公网直连使用 0.0.0.0；仅走宿主机反代时改为 127.0.0.1。
+FRONTEND_BIND_ADDRESS=0.0.0.0
 FRONTEND_PORT=9000
 XIANYU_NETWORK_SUBNET=172.30.56.0/24
 FRONTEND_IPV4_ADDRESS=172.30.56.10
@@ -481,6 +495,8 @@ TOKEN_CACHE_TTL_MAX_HOURS=10
 # Token过期时间（分钟）
 ACCESS_TOKEN_EXPIRE_MINUTES=1440
 REFRESH_TOKEN_EXPIRE_MINUTES=10080
+
+# 极验配置可选，变量说明见 backend-web/.env.example。
 
 # 定时任务间隔（分钟）
 REDELIVERY_INTERVAL=5
@@ -519,7 +535,7 @@ ENVEOF
     fi
 
     # 仅补齐缺失配置，保留已有值；可信地址引用实际前端 IP。
-    for proxy_setting in 'XIANYU_NETWORK_SUBNET=172.30.56.0/24' 'FRONTEND_IPV4_ADDRESS=172.30.56.10' 'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,${FRONTEND_IPV4_ADDRESS}/32'; do
+    for proxy_setting in 'FRONTEND_BIND_ADDRESS=0.0.0.0' 'XIANYU_NETWORK_SUBNET=172.30.56.0/24' 'FRONTEND_IPV4_ADDRESS=172.30.56.10' 'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,${FRONTEND_IPV4_ADDRESS}/32'; do
         proxy_key=${proxy_setting%%=*}
         if ! grep -qE "^[[:space:]]*(export[[:space:]]+)?${proxy_key}[[:space:]]*=" "$ENV_FILE"; then
             printf '\n%s\n' "$proxy_setting" >> "$ENV_FILE"
@@ -706,7 +722,7 @@ print_success_info() {
     echo "服务访问地址："
     echo "  宿主机反代目标: http://127.0.0.1:${frontend_port}"
     echo "  后端 / WebSocket / Scheduler: 仅项目容器网络访问"
-    echo "  公网访问: 请通过宿主机 Nginx / 宝塔域名入口"
+    echo "  公网直连（需对外绑定并放行端口）: http://服务器公网IP:${frontend_port}"
     echo ""
     echo "常用命令："
     echo "  查看状态: bash $0 status"

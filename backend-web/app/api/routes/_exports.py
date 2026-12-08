@@ -12,6 +12,8 @@ from fastapi import APIRouter
 from . import (
     activation,
     admin,
+    admin_stats,
+    scheduled_tasks,
     admin_users,
     admin_settlements,
     advertisements,
@@ -56,6 +58,7 @@ from . import (
     notifications,
     online_install,
     orders,
+    order_trend,
     password_login,
     product_publish,
     product_publish_capability,
@@ -73,6 +76,7 @@ from . import (
     external_orders,
     external_publish,
     proxy,
+    public_restart,
     public_status,
     refund_cancel,
     agree_deliver,
@@ -102,6 +106,7 @@ api_router = APIRouter()
 # 健康检查（放在最前面）
 api_router.include_router(health.router, tags=["健康检查"])  # 已定义prefix="/health"
 api_router.include_router(public_status.router, tags=["公开状态"])
+api_router.include_router(public_restart.router, tags=["公开服务重启"])
 
 # 注册所有路由
 # 注意：路由文件中已定义prefix的，这里不再重复添加prefix
@@ -122,6 +127,7 @@ api_router.include_router(cookies.router, prefix="/cookies", tags=["账号管理
 
 # 商品和订单
 api_router.include_router(selectable_items.router)  # 静态选择路由必须在商品动态路由之前挂载
+api_router.include_router(search.legacy_items_router, tags=["商品管理"])
 api_router.include_router(items.items_router, tags=["商品管理"])  # items.py已定义prefix="/items"
 api_router.include_router(orders.router, prefix="/orders", tags=["订单管理"])
 api_router.include_router(product_publish.router, tags=["商品发布"])  # 已定义prefix="/product-publish"
@@ -182,6 +188,9 @@ api_router.include_router(risk_control_logs.router, tags=["风控日志"])
 
 # 管理员功能
 api_router.include_router(admin.router, prefix="/admin", tags=["管理员功能"])
+api_router.include_router(admin_stats.router, prefix="/admin", tags=["管理员功能"])
+api_router.include_router(order_trend.router, prefix="/cookies", tags=["账号管理"])
+api_router.include_router(scheduled_tasks.router, prefix="/admin", tags=["管理员功能"])
 api_router.include_router(admin_users.router, prefix="/admin", tags=["管理员功能"])
 api_router.include_router(admin_settlements.router, prefix="/admin", tags=["管理员功能"])
 api_router.include_router(cookies_refresh_logs.router, prefix="/admin", tags=["COOKIES刷新日志"])

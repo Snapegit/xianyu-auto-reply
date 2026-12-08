@@ -23,10 +23,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.session import async_session_maker
 from common.models.card import Card
 from common.models.xy_order import XYOrder
+from common.services.card_api import CardApiError
 from common.services.card_delivery_content import build_delivery_content
 from common.services.card_matcher import CardMatcher
 from common.services.delivery_utils import CARD_SOURCE_PRIORITY, group_cards_by_source
 from common.utils.time_utils import get_beijing_now_naive
+from common.db.query_conditions import not_deleted
 
 # 同意后发货落库时「不覆盖为 shipped」的订单状态：终态 + 退款中。
 # 这些状态代表平台侧更真实的最终结果，覆盖会丢失信息（与 order_service 的终态语义保持一致）。
@@ -133,7 +135,7 @@ async def consume_card_and_record(
         card = (
             await session.execute(select(Card).where(
                 Card.id == card_id, Card.user_id == order.owner_id,
-                Card.is_deleted == False, Card.enabled == True,
+                not_deleted(Card), Card.enabled == True,
             ))
         ).scalars().first()
         if not card:
@@ -141,7 +143,12 @@ async def consume_card_and_record(
 
         contents: List[str] = []
         for _ in range(max(1, quantity)):
-            piece = await build_delivery_content(session, card, context)
+            try:
+                piece = await build_delivery_content(session, card, context)
+            except CardApiError as exc:
+                await session.rollback()
+                logger.opt(exception=exc).error("同意后发货取卡失败：order_no={} card_id={}", order_no, card_id)
+                return False, f"平台已确认发货，{exc}，请联系卖家补发", None
             if not piece:
                 # data 库存不足 / api 拉取失败：整体回滚，不消费不落库，交由买家重试或联系卖家
                 await session.rollback()

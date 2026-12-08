@@ -9,8 +9,7 @@
 3. 初始化系统设置
 
 使用方法：
-- 服务器启动时自动调用
-- 也可以手动运行：python -m common.db.init_database
+- 由 Backend-Web 启动入口统一调用。
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ import warnings
 from contextlib import asynccontextmanager, contextmanager
 
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import func, insert, select, text
 from sqlalchemy.exc import IntegrityError, SAWarning
 
 from common.db.default_publish_addresses import (
@@ -29,6 +28,7 @@ from common.db.default_publish_addresses import (
 )
 from common.db.auto_relist_schema import ensure_auto_relist_schema
 from common.db.advertisement_schema import ensure_advertisement_schema
+from common.db.delivery_timeout_schema import ensure_delivery_timeout_index
 from common.db.scheduled_publish_rule_schema import ensure_scheduled_publish_rule_schema
 from common.db.payment_schema import ensure_payment_schema
 from common.db.item_query_indexes import ensure_item_query_indexes
@@ -38,7 +38,13 @@ from common.db.notification_schema import ensure_notification_schema
 from common.db.card_schema import ensure_card_schema
 from common.db.auth_security_schema import ensure_auth_security_schema
 from common.db.registration_log_schema import ensure_registration_log_schema
+from common.db.query_indexes import ensure_query_indexes
 from common.db.session import async_engine, async_session_maker
+from common.db.query_conditions import not_deleted
+from common.models.card import Card
+from common.models.card_item_relation import CardItemRelation
+from common.models.listing_monitor_item import LISTING_MONITOR_ITEM_QUERY_INDEXES, ListingMonitorItem
+from common.models.risk_control_log import RISK_LOG_CREATED_INDEX, XYRiskControlLog
 from common.services.notification_types import NOTIFICATION_TYPE_DICTIONARY
 from common.utils.time_utils import get_beijing_now_naive
 from common.utils.security import generate_secret_key, get_password_hash
@@ -49,7 +55,7 @@ from common.utils.security import generate_secret_key, get_password_hash
 # 收敛成 30 秒后报错，让启动日志能直接看出是锁冲突。
 DDL_LOCK_WAIT_TIMEOUT_SECONDS = 30
 
-# 多服务（backend-web / scheduler / websocket 等）同时启动时，用 MySQL 命名锁把自检串行化，
+# 多个 Backend-Web 实例同时启动时，用 MySQL 命名锁把自检串行化，
 # 避免彼此争抢同一张表的元数据锁。名称与库同级，不同库互不影响。
 INIT_ADVISORY_LOCK_NAME = "xy_db_init"
 INIT_ADVISORY_LOCK_WAIT_SECONDS = 300
@@ -827,7 +833,8 @@ class DatabaseInitializer:
                 INDEX idx_rcl_account_status (account_id, processing_status),
                 INDEX idx_rcl_identifier_status_created (account_identifier, processing_status, created_at),
                 INDEX idx_rcl_status_event (processing_status, event_type),
-                INDEX idx_rcl_owner_created (owner_id, created_at)
+                INDEX idx_rcl_owner_created (owner_id, created_at),
+                INDEX idx_rcl_created_id (created_at, id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='风控日志表';
         """,
 
@@ -1657,7 +1664,8 @@ class DatabaseInitializer:
                 INDEX idx_arml_status_strategy_created (process_status, reply_strategy, created_at),
                 INDEX idx_arml_strategy_created (reply_strategy, created_at),
                 INDEX idx_arml_order_strategy_id (order_no, reply_strategy, id),
-                INDEX idx_arml_strategy_order_id (reply_strategy, order_no, id)
+                INDEX idx_arml_strategy_order_id (reply_strategy, order_no, id),
+                INDEX idx_arml_delivery_timeout (reply_strategy, send_status, id, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='自动回复消息日志表';
         """,
 
@@ -1837,6 +1845,8 @@ class DatabaseInitializer:
                 INDEX idx_lmi_order_pending (is_ordered, order_attempts),
                 INDEX idx_lmi_item_ordered (item_id, is_ordered),
                 INDEX idx_lmi_owner_publish (owner_id, publish_time),
+                INDEX idx_lmi_publish_created (publish_time, id, created_at),
+                INDEX idx_lmi_owner_created_publish_id (owner_id, created_at, publish_time, id),
                 INDEX idx_lmi_owner_order_pending (owner_id, is_ordered, created_at, order_attempts),
                 INDEX idx_lmi_owner_task_created (owner_id, monitor_task_id, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='商品监控采集商品信息表';
@@ -2328,7 +2338,7 @@ class DatabaseInitializer:
             logger.info("=" * 50)
             logger.info("开始初始化数据库...")
 
-            # 命名锁保证多服务同时启动时只有一个进程在建表/改表，避免元数据锁互相阻塞
+            # 命名锁串行化多个 Backend-Web 实例的建表和迁移，避免争抢元数据锁。
             async with init_advisory_lock():
                 # 使用上下文管理器抑制初始化时的重复警告日志
                 with suppress_db_warnings():
@@ -2370,9 +2380,16 @@ class DatabaseInitializer:
                     async with ddl_connection() as conn:
                         await ensure_scheduled_publish_rule_schema(conn)
 
-                    # 商品管理与卡券待选商品索引统一自检，只补齐缺失索引。
+                    # 商品、风控日志和发货超时检测等查询索引在同一个启动锁下补齐。
                     async with ddl_connection() as conn:
                         await ensure_item_query_indexes(conn)
+                        await ensure_query_indexes(
+                            conn, ListingMonitorItem.__table__, LISTING_MONITOR_ITEM_QUERY_INDEXES, label="采集商品查询",
+                        )
+                        await ensure_query_indexes(
+                            conn, XYRiskControlLog.__table__, (RISK_LOG_CREATED_INDEX,), label="风控日志查询",
+                        )
+                        await ensure_delivery_timeout_index(conn)
 
                     # API关键词配置供自动回复执行，表结构与中文字典统一幂等补齐。
                     async with ddl_connection() as conn:
@@ -4175,12 +4192,8 @@ class DatabaseInitializer:
                     return
                 
                 # 统计需要迁移的数据量
-                count_result = await session.execute(
-                    text("""
-                        SELECT COUNT(*) FROM xy_cards 
-                        WHERE item_id IS NOT NULL AND item_id != '' AND is_deleted = 0
-                    """)
-                )
+                source_conditions = (Card.item_id.is_not(None), Card.item_id != '', not_deleted(Card))
+                count_result = await session.execute(select(func.count()).select_from(Card).where(*source_conditions))
                 total = count_result.scalar()
                 
                 if total == 0:
@@ -4189,12 +4202,11 @@ class DatabaseInitializer:
                 
                 # 首次迁移：从 xy_cards 导入到关联表
                 migrate_result = await session.execute(
-                    text("""
-                        INSERT IGNORE INTO xy_card_item_relations (user_id, card_id, item_id, dock_record_id, created_at, updated_at)
-                        SELECT user_id, id, item_id, 0, NOW(), NOW()
-                        FROM xy_cards
-                        WHERE item_id IS NOT NULL AND item_id != '' AND is_deleted = 0
-                    """)
+                    insert(CardItemRelation.__table__).prefix_with('IGNORE', dialect='mysql').from_select(
+                        ['user_id', 'card_id', 'item_id', 'dock_record_id', 'created_at', 'updated_at'],
+                        select(Card.user_id, Card.id, Card.item_id, 0, func.now(), func.now())
+                        .where(*source_conditions), include_defaults=False,
+                    )
                 )
                 await session.commit()
                 
@@ -4341,12 +4353,6 @@ class DatabaseInitializer:
 
 
 async def init_database():
-    """初始化数据库（供外部调用）"""
+    """由 Backend-Web 在启动时统一初始化主系统数据库。"""
     initializer = DatabaseInitializer()
     await initializer.init_all()
-
-
-# 如果直接运行此脚本
-if __name__ == "__main__":
-    import asyncio
-    asyncio.run(init_database())

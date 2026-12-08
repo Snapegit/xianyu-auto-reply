@@ -1,4 +1,5 @@
 import { get, post, put, del } from '@/utils/request'
+import { ApiBusinessError } from '@/utils/apiError'
 import type { AccountDetail, ApiResponse } from '@/types'
 
 // API前缀
@@ -484,6 +485,9 @@ export interface AIReplySettings {
   ai_time_range_end?: string
   manual_reply_ai_pause_enabled?: boolean
   manual_reply_ai_pause_minutes?: number
+  ai_pre_reply_enabled?: boolean
+  ai_pre_reply_text?: string
+  ai_pre_reply_cooldown_minutes?: number
   // 兼容旧字段（前端内部使用）
   enabled?: boolean
 }
@@ -500,8 +504,10 @@ export interface AIModelListResponse {
 }
 
 // 获取AI回复设置
-export const getAIReplySettings = (cookieId: string): Promise<AIReplySettings> => {
-  return get(`${AI_SETTINGS_PREFIX}/${cookieId}`)
+export const getAIReplySettings = async (cookieId: string): Promise<AIReplySettings> => {
+  const settings = await get<AIReplySettings | { success: false; message: string }>(`${AI_SETTINGS_PREFIX}/${cookieId}`)
+  if ('success' in settings) throw new Error(settings.message)
+  return settings
 }
 
 // 更新AI回复设置
@@ -525,6 +531,11 @@ export const updateAIReplySettings = (cookieId: string, settings: Partial<AIRepl
   }
   if (settings.manual_reply_ai_pause_minutes !== undefined) {
     payload.manual_reply_ai_pause_minutes = settings.manual_reply_ai_pause_minutes
+  }
+  if (settings.ai_pre_reply_enabled !== undefined) payload.ai_pre_reply_enabled = settings.ai_pre_reply_enabled
+  if (settings.ai_pre_reply_text !== undefined) payload.ai_pre_reply_text = settings.ai_pre_reply_text
+  if (settings.ai_pre_reply_cooldown_minutes !== undefined) {
+    payload.ai_pre_reply_cooldown_minutes = settings.ai_pre_reply_cooldown_minutes
   }
   return put(`${AI_SETTINGS_PREFIX}/${cookieId}`, payload)
 }
@@ -750,26 +761,26 @@ export interface AccountStats {
   remaining_account_count: number | null
 }
 
-export const getAccountStats = async (): Promise<AccountStats> => {
-  const response = await get<ApiResponse<AccountStats>>(`${COOKIE_PREFIX}/stats`)
-  if (!response.success || !response.data) {
-    throw new Error(response.message || '获取统计数据失败')
+export const getAccountStats = async (signal?: AbortSignal): Promise<AccountStats> => {
+  const response = await get<ApiResponse<AccountStats> | null>(`${COOKIE_PREFIX}/stats`, { signal })
+  if (response?.success !== true || !response.data) {
+    throw new ApiBusinessError(response?.message || '获取统计数据失败', response?.code)
   }
   return response.data
 }
 
-// 14天订单金额趋势数据项
+// 30天订单金额趋势数据项
 export interface OrderTrendItem {
   date: string
   amount: number
   count: number
 }
 
-// 获取近14天订单金额趋势
-export const getOrderAmountTrend = async (): Promise<OrderTrendItem[]> => {
-  const response = await get<ApiResponse<{ trend: OrderTrendItem[] }>>(`${COOKIE_PREFIX}/stats/order-trend`)
-  if (!response.success || !response.data) {
-    throw new Error(response.message || '获取订单金额趋势失败')
+// 获取近30天订单金额趋势
+export const getOrderAmountTrend = async (signal?: AbortSignal): Promise<OrderTrendItem[]> => {
+  const response = await get<ApiResponse<{ trend: OrderTrendItem[] }> | null>(`${COOKIE_PREFIX}/stats/order-trend`, { signal })
+  if (response?.success !== true || !Array.isArray(response.data?.trend)) {
+    throw new ApiBusinessError(response?.message || '获取订单金额趋势失败', response?.code)
   }
   return response.data.trend
 }

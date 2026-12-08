@@ -1,8 +1,9 @@
 /** 公开广告展示组件：左侧推荐轮播，右侧可展开的文字广告，供首页和仪表盘复用。 */
 import { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { ChevronDown, ChevronUp, ExternalLink, Loader2, RefreshCw } from 'lucide-react'
+import { ChevronDown, ChevronUp, ExternalLink, Loader2 } from 'lucide-react'
 import type { AdvertisementPlacement, PublicAdsResponse } from '@/api/advertisements'
+import { RefreshButton } from './RefreshButton'
 
 interface PublicAdvertisementsProps {
   placement: AdvertisementPlacement
@@ -10,6 +11,7 @@ interface PublicAdvertisementsProps {
   adsLoading: boolean
   adsError: string
   loadAds: () => Promise<void>
+  onRefresh?: () => void
 }
 
 /** 仅允许 HTTP(S) 或相对地址，防止广告链接和图片执行不可信协议。 */
@@ -39,10 +41,15 @@ function AdsLoading() {
 }
 
 /** 展示实际公开广告，并支持轮播选择、文字展开及失败后重试。 */
-export function PublicAdvertisements({ placement, adsData, adsLoading, adsError, loadAds }: PublicAdvertisementsProps) {
+export function PublicAdvertisements({ placement, adsData, adsLoading, adsError, loadAds, onRefresh }: PublicAdvertisementsProps) {
   const [carouselIndex, setCarouselIndex] = useState(0)
-  const [expandedTextAds, setExpandedTextAds] = useState<Set<string>>(new Set())
+  const [textAdToggles, setTextAdToggles] = useState<{
+    ads: PublicAdsResponse['text']
+    ids: Set<string>
+  }>()
   const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null)
+  const expandTextAdsByDefault = adsData.text.length <= 2
+  const toggledTextAdIds = textAdToggles?.ads === adsData.text ? textAdToggles.ids : undefined
   const currentAd = adsData.carousel[carouselIndex] || adsData.carousel[0]
   const currentImageUrl = getAdUrl(currentAd?.image_url || null)
   const carouselHeightClass = placement === 'home' ? 'h-80 sm:h-[30rem]' : 'h-48 sm:h-56'
@@ -50,7 +57,6 @@ export function PublicAdvertisements({ placement, adsData, adsLoading, adsError,
 
   useEffect(() => {
     setCarouselIndex(0)
-    setExpandedTextAds(new Set())
     setFailedImageUrl(null)
   }, [adsData])
 
@@ -64,22 +70,26 @@ export function PublicAdvertisements({ placement, adsData, adsLoading, adsError,
 
   /** 切换指定文字广告的展开状态，不影响其他广告。 */
   const toggleTextAd = (identity: string) => {
-    setExpandedTextAds((previous) => {
-      const next = new Set(previous)
+    setTextAdToggles((previous) => {
+      const next = new Set(previous?.ads === adsData.text ? previous.ids : undefined)
       if (next.has(identity)) next.delete(identity)
       else next.add(identity)
-      return next
+      return { ads: adsData.text, ids: next }
     })
   }
 
   return (
     <div className="space-y-3" aria-busy={adsLoading}>
+      {onRefresh && (
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="vben-card-title">广告</h2>
+          <RefreshButton label="刷新广告" loading={adsLoading} onRefresh={onRefresh} />
+        </div>
+      )}
       {adsError && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-400" role="alert">
           <span className="min-w-0 break-words">{adsError}</span>
-          <button type="button" onClick={() => void loadAds()} disabled={adsLoading} className="btn-ios-secondary btn-sm">
-            <RefreshCw className="h-4 w-4" />重新加载
-          </button>
+          {!onRefresh && <RefreshButton label="重新加载" loading={adsLoading} onRefresh={() => void loadAds()} />}
         </div>
       )}
       <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2 }} className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -136,7 +146,7 @@ export function PublicAdvertisements({ placement, adsData, adsLoading, adsError,
             <div className={`${textAdsHeightClass} space-y-2 overflow-y-auto`}>
               {adsData.text.length > 0 ? adsData.text.map((ad) => {
                 const identity = getAdIdentity(ad)
-                const expanded = expandedTextAds.has(identity)
+                const expanded = toggledTextAdIds?.has(identity) ? !expandTextAdsByDefault : expandTextAdsByDefault
                 return (
                 <div key={identity} className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700">
                   <div className="flex items-center justify-between bg-slate-50 p-3 dark:bg-slate-800">

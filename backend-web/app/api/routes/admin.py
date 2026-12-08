@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -33,6 +32,7 @@ from app.services.dashboard_stats_service import DashboardStatsService
 from app.services.scheduled_batch_log_service import ScheduledBatchLogService
 
 from common.utils.time_utils import get_beijing_now_naive, safe_isoformat
+from common.utils.date_filters import date_filter_bounds
 router = APIRouter(tags=["admin"])
 settings = get_settings()
 
@@ -280,11 +280,15 @@ async def get_system_stats(
     current_user: User = Depends(deps.get_current_admin_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
-    """获取系统统计信息"""
+    """返回管理员统计，查询消息服务前先归还本次只读查询的数据库连接。"""
     stats = await DashboardStatsService(session).get_admin_dashboard_stats(current_user_id=current_user.id)
+    await session.close()
+    online_cookies = await DashboardStatsService.get_online_cookies_count()
     return {
         "success": True,
         **stats,
+        "online_cookies": online_cookies,
+        "online_cookies_message": "查询成功" if online_cookies is not None else "在线账号数量暂不可用，请稍后刷新",
     }
 
 
@@ -419,6 +423,11 @@ async def list_redelivery_batches(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
     """获取定时补发货执行批次列表（管理员专用）"""
+    try:
+        date_filter_bounds(start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     service = ScheduledBatchLogService(session)
     batches, total = await service.list_redelivery_batches(
         start_date=start_date,
@@ -467,6 +476,11 @@ async def list_rate_batches(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
     """获取定时补评价执行批次列表（管理员专用）"""
+    try:
+        date_filter_bounds(start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     service = ScheduledBatchLogService(session)
     batches, total = await service.list_rate_batches(
         start_date=start_date,
@@ -503,201 +517,6 @@ async def get_rate_batch_detail(
     }
 
 
-# ==================== 定时任务管理接口 ====================
-
-async def _notify_scheduler_reload() -> bool:
-    """
-    通知Scheduler服务重新加载任务配置
-    
-    Returns:
-        是否成功
-    """
-    from app.core.http_client import get_http_client
-    from app.core.config import get_settings
-    from loguru import logger
-    
-    try:
-        settings = get_settings()
-        http_client = get_http_client()
-        url = f"{settings.scheduler_service_url}/internal/tasks/reload"
-        
-        response = await http_client.post(url)
-        
-        if response.get("success"):
-            logger.info("[定时任务配置] 已通知Scheduler服务重新加载配置")
-            return True
-        else:
-            logger.warning(f"[定时任务配置] 通知Scheduler服务失败: {response.get('message')}")
-            return False
-    except Exception as e:
-        logger.error(f"[定时任务配置] 通知Scheduler服务异常: {e}")
-        return False
-
-
-@router.get("/scheduled-tasks")
-async def list_scheduled_tasks(
-    _: User = Depends(deps.get_current_admin_user),
-    session: AsyncSession = Depends(deps.get_db_session),
-) -> dict:
-    """获取定时任务列表（管理员专用）"""
-    from common.models.scheduled_task import ScheduledTask
-    from loguru import logger
-    
-    try:
-        # 直接查询数据库获取任务列表
-        stmt = select(ScheduledTask).order_by(ScheduledTask.id)
-        result = await session.execute(stmt)
-        tasks = result.scalars().all()
-        
-        tasks_data = []
-        for task in tasks:
-            tasks_data.append({
-                "id": task.id,
-                "task_code": task.task_code,
-                "task_name": task.task_name,
-                "interval_seconds": task.interval_seconds,
-                "enabled": task.enabled,
-                "description": task.description,
-                "created_at": safe_isoformat(task.created_at),
-                "updated_at": safe_isoformat(task.updated_at),
-            })
-        
-        return {
-            "success": True,
-            "message": "查询成功",
-            "data": tasks_data,
-        }
-    except Exception as e:
-        logger.error(f"[定时任务配置] 查询任务配置失败: {e}")
-        return {
-            "success": False,
-            "message": f"查询任务配置失败: {str(e)}",
-            "data": None,
-        }
-
-
-@router.put("/scheduled-tasks/{task_code}")
-async def update_scheduled_task(
-    task_code: str,
-    interval_seconds: int | None = None,
-    enabled: bool | None = None,
-    _: User = Depends(deps.get_current_admin_user),
-    session: AsyncSession = Depends(deps.get_db_session),
-) -> dict:
-    """更新定时任务配置（管理员专用）"""
-    from common.models.scheduled_task import ScheduledTask
-    from loguru import logger
-    from app.core.http_client import get_http_client
-    from app.core.config import get_settings
-    
-    settings = get_settings()
-    
-    try:
-        # 查询任务
-        stmt = select(ScheduledTask).where(ScheduledTask.task_code == task_code)
-        result = await session.execute(stmt)
-        task = result.scalar_one_or_none()
-        
-        if not task:
-            return {
-                "success": False,
-                "message": f"任务不存在: {task_code}",
-                "data": None,
-            }
-        
-        # 更新字段
-        if interval_seconds is not None:
-            if interval_seconds < 1:
-                return {
-                    "success": False,
-                    "message": "执行间隔不能小于1秒",
-                    "data": None,
-                }
-            task.interval_seconds = interval_seconds
-        
-        if enabled is not None:
-            task.enabled = enabled
-        
-        await session.commit()
-        await session.refresh(task)
-        
-        logger.info(
-            f"[定时任务配置] 任务配置已更新: {task_code}, "
-            f"间隔={task.interval_seconds}秒, 启用={task.enabled}"
-        )
-        
-        # 通知Scheduler服务重新加载配置
-        reload_success = False
-        try:
-            http_client = get_http_client()
-            url = f"{settings.scheduler_service_url}/internal/tasks/reload"
-            response = await http_client.post(url)
-            if response.get("success"):
-                reload_success = True
-                logger.info(f"[定时任务配置] 已通知Scheduler服务重新加载配置: {task_code}")
-            else:
-                logger.warning(f"[定时任务配置] 通知Scheduler服务失败: {response.get('message')}")
-        except Exception as e:
-            logger.error(f"[定时任务配置] 通知Scheduler服务异常: {e}")
-        
-        return {
-            "success": True,
-            "message": "更新成功" + ("，已通知调度器刷新配置" if reload_success else ""),
-            "data": {
-                "id": task.id,
-                "task_code": task.task_code,
-                "task_name": task.task_name,
-                "interval_seconds": task.interval_seconds,
-                "enabled": task.enabled,
-                "description": task.description,
-            },
-        }
-    except Exception as e:
-        logger.error(f"[定时任务配置] 更新任务配置失败: {e}")
-        await session.rollback()
-        return {
-            "success": False,
-            "message": f"更新任务配置失败: {str(e)}",
-            "data": None,
-        }
-
-
-@router.post("/scheduled-tasks/{task_code}/trigger")
-async def trigger_scheduled_task(
-    task_code: str,
-    _: User = Depends(deps.get_current_admin_user),
-) -> dict:
-    """手动触发定时任务执行（管理员专用）"""
-    from loguru import logger
-    from app.core.http_client import get_http_client
-    from app.core.config import get_settings
-    
-    settings = get_settings()
-    
-    try:
-        http_client = get_http_client()
-        url = f"{settings.scheduler_service_url}/internal/tasks/{task_code}/trigger"
-        response = await http_client.post(url)
-        
-        if response.get("success"):
-            logger.info(f"[定时任务] 手动触发任务成功: {task_code}")
-            return {
-                "success": True,
-                "message": response.get("message", f"任务 {task_code} 已触发执行"),
-            }
-        else:
-            return {
-                "success": False,
-                "message": response.get("message", "触发任务失败"),
-            }
-    except Exception as e:
-        logger.error(f"[定时任务] 手动触发任务异常: {e}")
-        return {
-            "success": False,
-            "message": f"触发任务失败: {str(e)}",
-        }
-
-
 # ==================== 定时擦亮日志接口 ====================
 
 @router.get("/polish-batches")
@@ -710,6 +529,11 @@ async def list_polish_batches(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
     """获取定时擦亮执行批次列表（管理员专用）"""
+    try:
+        date_filter_bounds(start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     service = ScheduledBatchLogService(session)
     batches, total = await service.list_polish_batches(
         start_date=start_date,
@@ -874,6 +698,11 @@ async def list_red_flower_batches(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
     """获取求小红花执行批次列表（管理员专用）"""
+    try:
+        date_filter_bounds(start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     from app.services.scheduled_batch_log_service import ScheduledBatchLogService
 
     service = ScheduledBatchLogService(session)
@@ -955,7 +784,6 @@ async def list_login_renew_batches(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
     """获取登录续期执行批次列表（管理员专用）"""
-    from datetime import datetime
     from sqlalchemy import case
     
     # 构建基础查询 - 按batch_id分组统计
@@ -970,20 +798,15 @@ async def list_login_renew_batches(
     ).group_by(ScheduledLoginRenewLog.batch_id)
     
     # 时间范围筛选
-    if start_date:
-        try:
-            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
-            base_query = base_query.having(func.min(ScheduledLoginRenewLog.created_at) >= start_dt)
-        except ValueError:
-            pass
-    
-    if end_date:
-        try:
-            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
-            end_dt = end_dt.replace(hour=23, minute=59, second=59)
-            base_query = base_query.having(func.min(ScheduledLoginRenewLog.created_at) <= end_dt)
-        except ValueError:
-            pass
+    try:
+        start_dt, end_dt = date_filter_bounds(start_date, end_date)
+    except ValueError as exc:
+        return {"success": False, "code": 40001, "message": str(exc), "data": None}
+
+    if start_dt is not None:
+        base_query = base_query.having(func.min(ScheduledLoginRenewLog.created_at) >= start_dt)
+    if end_dt is not None:
+        base_query = base_query.having(func.min(ScheduledLoginRenewLog.created_at) < end_dt)
     
     # 查询总数
     count_subquery = base_query.subquery()
@@ -1141,20 +964,15 @@ async def list_close_notice_batches(
     ).group_by(ScheduledCloseNoticeLog.batch_id)
 
     # 时间范围筛选
-    if start_date:
-        try:
-            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
-            base_query = base_query.having(func.min(ScheduledCloseNoticeLog.created_at) >= start_dt)
-        except ValueError:
-            pass
+    try:
+        start_dt, end_dt = date_filter_bounds(start_date, end_date)
+    except ValueError as exc:
+        return {"success": False, "code": 40001, "message": str(exc), "data": None}
 
-    if end_date:
-        try:
-            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
-            end_dt = end_dt.replace(hour=23, minute=59, second=59)
-            base_query = base_query.having(func.min(ScheduledCloseNoticeLog.created_at) <= end_dt)
-        except ValueError:
-            pass
+    if start_dt is not None:
+        base_query = base_query.having(func.min(ScheduledCloseNoticeLog.created_at) >= start_dt)
+    if end_dt is not None:
+        base_query = base_query.having(func.min(ScheduledCloseNoticeLog.created_at) < end_dt)
 
     # 统计总批次数
     count_stmt = select(func.count()).select_from(base_query.subquery())

@@ -23,11 +23,11 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from fastapi.responses import JSONResponse
 
 from app.core.config import get_settings
+from app.core.qrcode_files import STATIC_ROOT, QrcodeStaticFiles
 from app.services.db_backup_log_service import DbBackupLogService
 from app.services.system_setting_service import SystemSettingService
 from common.core.request_origin_log import RequestOriginLoggingMiddleware
@@ -35,8 +35,7 @@ from common.db.error_messages import get_public_database_error_message
 from common.db.init_database import init_database
 from common.db.redis_client import close_redis_client, initialize_redis_client
 from common.db.session import async_engine, async_session_maker
-from common.services.audit_writer import report_safely
-from common.services.security_frequency_lifecycle import run_security_frequency, stop_security_frequency
+from common.services.geetest import get_geetest_config
 from common.utils.async_cleanup import complete_before_cancellation
 from common.utils.logging_utils import setup_logging
 from common.utils.network_utils import resolve_listen_host
@@ -78,6 +77,7 @@ async def check_database_connection():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
+    get_geetest_config()
     logger.info(f"{settings.project_name} 启动中...")
     logger.info(f"服务端口: {settings.service_port}")
     logger.info(f"数据库: {settings.mysql_host}:{settings.mysql_port}/{settings.mysql_database}")
@@ -142,7 +142,7 @@ async def lifespan(app: FastAPI):
     log_retention_sync_task = asyncio.create_task(run_db_log_retention_sync())
     
     # 确保上传目录存在
-    static_path = Path(settings.static_dir)
+    static_path = STATIC_ROOT
     upload_dirs = [
         static_path / "uploads",
         static_path / "uploads" / "face",
@@ -168,22 +168,9 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("已禁用自动启动Goofish定时采集任务（AUTO_START_CRAWL_JOBS=false）")
     
-    security_stop = asyncio.Event()
-    security_worker = asyncio.create_task(run_security_frequency(security_stop))
     try:
         yield
     finally:
-        cancellation = None
-        shutdown_error = None
-        try:
-            await stop_security_frequency(security_stop, security_worker)
-        except asyncio.CancelledError as exc:
-            # 排空方法完成必要审计后才传播取消，继续释放资源后再恢复取消语义。
-            cancellation = exc
-        except Exception as exc:
-            # 自动循环已经结束并排空审计后发生的关闭异常，不能跳过其他资源的释放。
-            shutdown_error = exc
-            report_safely('安全检查关闭失败，继续释放资源', exc)
         try:
             logger.info(f"{settings.project_name} 关闭中...")
 
@@ -224,12 +211,7 @@ async def lifespan(app: FastAPI):
             except asyncio.CancelledError:
                 pass
         finally:
-            # 审计已排空；资源关闭异常或再次取消也必须等待统一数据库引擎释放。
-            await complete_before_cancellation(async_engine.dispose(), operation='关闭安全任务后释放数据库引擎')
-            if cancellation is not None:
-                raise cancellation
-            if shutdown_error is not None:
-                raise shutdown_error
+            await complete_before_cancellation(async_engine.dispose(), operation='关闭网页后端数据库引擎')
 
 
 async def start_goofish_crawl_jobs():
@@ -253,7 +235,7 @@ async def start_goofish_crawl_jobs():
         started_count = 0
         for job in jobs:
             try:
-                manager.start_job(job_id=job.id)
+                await manager.start_job(job_id=job.id)
                 started_count += 1
                 logger.info(f"已启动 Goofish 采集任务: job_id={job.id}, keyword={job.keyword}")
             except Exception as e:
@@ -291,11 +273,10 @@ app.add_middleware(
 )
 app.add_middleware(RequestOriginLoggingMiddleware)
 
-# 挂载静态文件目录
-static_path = Path(settings.static_dir)
-if static_path.exists():
-    app.mount("/static", StaticFiles(directory=str(static_path)), name="static")
-    logger.info(f"静态文件路径已挂载: /static -> {static_path.absolute()}")
+# 静态资源和二维码上传使用同一个配置目录。
+STATIC_ROOT.mkdir(parents=True, exist_ok=True)
+app.mount("/static", QrcodeStaticFiles(directory=str(STATIC_ROOT)), name="static")
+logger.info("静态文件路径已挂载: /static -> {}", STATIC_ROOT)
 
 
 # 挂载API路由
