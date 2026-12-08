@@ -50,11 +50,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
     && apt-get purge -y --auto-remove gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 
-# 浏览器：playwright 安装系统依赖，patchright 复用同一套依赖，避免第二次 apt
-RUN HTTPS_PROXY=${HTTPS_PROXY} https_proxy=${HTTPS_PROXY} HTTP_PROXY=${HTTP_PROXY} http_proxy=${HTTP_PROXY} NO_PROXY=mirrors.ustc.edu.cn no_proxy=mirrors.ustc.edu.cn python -m playwright install --with-deps chromium \
-    && HTTPS_PROXY=${HTTPS_PROXY} https_proxy=${HTTPS_PROXY} HTTP_PROXY=${HTTP_PROXY} http_proxy=${HTTP_PROXY} python -m patchright install chromium \
-    && rm -rf /var/lib/apt/lists/* /root/.cache/ms-playwright/.links
-
 # 创建日志目录
 RUN mkdir -p /app/backend-web/logs /app/static/uploads
 

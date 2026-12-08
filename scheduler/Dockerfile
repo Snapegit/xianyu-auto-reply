@@ -48,10 +48,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
     && apt-get purge -y --auto-remove gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 
-# 安装Playwright浏览器
-RUN HTTPS_PROXY=${HTTPS_PROXY} https_proxy=${HTTPS_PROXY} HTTP_PROXY=${HTTP_PROXY} http_proxy=${HTTP_PROXY} NO_PROXY=mirrors.ustc.edu.cn no_proxy=mirrors.ustc.edu.cn python -m playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/* /root/.cache/ms-playwright/.links
-
 # 创建日志目录
 RUN mkdir -p /app/scheduler/logs
 
