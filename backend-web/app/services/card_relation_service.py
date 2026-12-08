@@ -41,32 +41,34 @@ class CardRelationMixin:
         matcher = CardMatcher(self.session)
         return await matcher.get_cards_by_item_id(item_id, spec_name, spec_value, user_id=user_id)
 
-    async def batch_clear_item_relations(self, item_ids: List[str], user_id: int) -> int:
+    async def batch_clear_item_relations(self, item_ids: List[str], user_id: int, *, is_admin: bool = False) -> int:
         """批量清空商品的卡券关联关系（不删除卡券本身）
-        
+
         Args:
             item_ids: 商品ID列表
-            
+            is_admin: 管理员代操作时按商品所有者清理
+
         Returns:
             删除的关联记录总数
         """
         matcher = CardMatcher(self.session)
-        removed = await matcher.batch_delete_relations_by_item_ids(item_ids, user_id)
+        removed = await matcher.batch_delete_relations_by_item_ids(item_ids, user_id, is_admin=is_admin)
         await self.session.commit()
         return removed
 
-    async def delete_card_item_relation(self, card_id: int, item_id: str, user_id: int) -> bool:
+    async def delete_card_item_relation(self, card_id: int, item_id: str, user_id: int, *, is_admin: bool = False) -> bool:
         """删除指定卡券与指定商品的关联关系
-        
+
         Args:
             card_id: 卡券ID
             item_id: 商品ID
-            
+            is_admin: 管理员代操作时按商品所有者撤销
+
         Returns:
             是否成功删除
         """
         matcher = CardMatcher(self.session)
-        success = await matcher.delete_relation_by_card_and_item(card_id, item_id, user_id)
+        success = await matcher.delete_relation_by_card_and_item(card_id, item_id, user_id, is_admin=is_admin)
         await self.session.commit()
         return success
 
@@ -75,19 +77,22 @@ class CardRelationMixin:
         item_id: str,
         user_id: int,
         card_relations: List[Dict[str, Any]],
+        *,
+        is_admin: bool = False,
     ) -> Dict[str, int]:
         """更新商品关联的卡券列表（先删旧关联再插新关联）
-        
+
         Args:
             item_id: 商品ID
             user_id: 用户ID
             card_relations: 卡券关联列表，每个元素含 card_id, source, dock_record_id
-            
+            is_admin: 管理员代操作时按商品所有者落库
+
         Returns:
             {"added": 新增数量, "removed": 删除数量}
         """
         matcher = CardMatcher(self.session)
-        result = await matcher.update_item_card_relations(item_id, user_id, card_relations=card_relations)
+        result = await matcher.update_item_card_relations(item_id, user_id, card_relations=card_relations, is_admin=is_admin)
         await self.session.commit()
         return result
 
@@ -96,19 +101,22 @@ class CardRelationMixin:
         user_id: int,
         card_ids: List[int],
         item_ids: List[str],
+        *,
+        is_admin: bool = False,
     ) -> Dict[str, int]:
         """批量绑定卡券到商品（通过关联表，不再复制卡券）
-        
+
         Args:
             user_id: 用户ID
             card_ids: 卡券ID列表
             item_ids: 商品ID列表
-            
+            is_admin: 管理员代操作时按商品所有者落库
+
         Returns:
             {"success_count": 成功数量, "fail_count": 失败数量}
         """
         matcher = CardMatcher(self.session)
-        result = await matcher.batch_bind_cards_to_items(user_id, card_ids, item_ids)
+        result = await matcher.batch_bind_cards_to_items(user_id, card_ids, item_ids, is_admin=is_admin)
         await self.session.commit()
         return result
 
@@ -117,19 +125,22 @@ class CardRelationMixin:
         card_id: int,
         user_id: int,
         item_ids: List[str],
+        *,
+        is_admin: bool = False,
     ) -> Dict[str, int]:
         """更新卡券的商品关联关系
-        
+
         Args:
             card_id: 卡券ID
             user_id: 用户ID
             item_ids: 新的商品ID列表
-            
+            is_admin: 管理员代操作时按商品所有者落库
+
         Returns:
             {"added": 新增数量, "removed": 删除数量}
         """
         matcher = CardMatcher(self.session)
-        result = await matcher.update_card_item_relations(card_id, user_id, item_ids)
+        result = await matcher.update_card_item_relations(card_id, user_id, item_ids, is_admin=is_admin)
         await self.session.commit()
         return result
 

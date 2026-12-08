@@ -280,6 +280,7 @@ async def update_card_items(
         card_id=card_id,
         user_id=current_user.id,
         item_ids=request.item_ids,
+        is_admin=is_admin_user(current_user),
     )
     return ApiResponse(
         success=True,
@@ -304,6 +305,7 @@ async def batch_bind_cards(
         user_id=current_user.id,
         card_ids=request.card_ids,
         item_ids=request.item_ids,
+        is_admin=is_admin_user(current_user),
     )
 
     return ApiResponse(
@@ -353,6 +355,7 @@ async def batch_save_card(
             is_multi_spec=request.is_multi_spec or False,
             spec_name=request.spec_name if request.is_multi_spec else None,
             spec_value=request.spec_value if request.is_multi_spec else None,
+            is_admin=is_admin_user(current_user),
         )
         
         return ApiResponse(
@@ -372,7 +375,9 @@ async def delete_card_item_relation(
     card_service: CardService = Depends(get_card_service),
 ):
     """删除指定卡券与指定商品的关联关系"""
-    success = await card_service.delete_card_item_relation(card_id, item_id, current_user.id)
+    success = await card_service.delete_card_item_relation(
+        card_id, item_id, current_user.id, is_admin=is_admin_user(current_user),
+    )
     if success:
         return ApiResponse(success=True, message="已删除关联关系")
     return ApiResponse(success=False, code=40001, message="未找到该关联关系")
@@ -395,6 +400,7 @@ async def update_item_cards(
         item_id=item_id,
         user_id=current_user.id,
         card_relations=card_relations,
+        is_admin=is_admin_user(current_user),
     )
     return ApiResponse(
         success=True,
@@ -413,7 +419,9 @@ async def batch_clear_item_relations(
     if not request.item_ids:
         return ApiResponse(success=False, code=40001, message="请至少选择一个商品")
 
-    removed = await card_service.batch_clear_item_relations(request.item_ids, current_user.id)
+    removed = await card_service.batch_clear_item_relations(
+        request.item_ids, current_user.id, is_admin=is_admin_user(current_user),
+    )
     return ApiResponse(
         success=True,
         message=f"已清空 {len(request.item_ids)} 个商品的卡券关联（共删除 {removed} 条关联记录）",

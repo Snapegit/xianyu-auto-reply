@@ -259,6 +259,7 @@ class CardMutationMixin:
         is_multi_spec: bool = False,
         spec_name: Optional[str] = None,
         spec_value: Optional[str] = None,
+        is_admin: bool = False,
     ) -> Dict[str, Any]:
         """创建一个卡券并通过关联表绑定到多个商品（替代旧的复制卡券逻辑）
         
@@ -273,8 +274,12 @@ class CardMutationMixin:
         if use_no_logistics_form and card_type != "text":
             raise ValueError("无需邮寄表单发货仅支持固定文字卡券")
 
-        # 整组商品授权先于创建卡券，避免批量请求部分成功留下数据。
-        item_ids = await CardAccess(self.session).require_items(item_ids, user_id)
+        # 整组商品授权先于创建卡券，避免批量请求部分成功留下数据；
+        # 管理员代操作时放开商品归属限制，绑定仍按商品所有者落库。
+        if is_admin:
+            item_ids = list(await CardAccess(self.session).resolve_item_owners(item_ids))
+        else:
+            item_ids = await CardAccess(self.session).require_items(item_ids, user_id)
 
         # 1. 创建卡券（不设置 item_id，因为走关联表）
         card = Card(
@@ -310,6 +315,7 @@ class CardMutationMixin:
             user_id=user_id,
             card_ids=[card.id],
             item_ids=item_ids,
+            is_admin=is_admin,
         )
         
         await self.session.commit()

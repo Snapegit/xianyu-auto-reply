@@ -167,19 +167,17 @@ class CardRelations:
                and row.user_id != user_id for row in rows):
             raise CardAccessError("存在其他用户的历史关联，请联系管理员核实")
 
-    async def update_card_item_relations(self, card_id: int, user_id: int, item_ids) -> dict[str, int]:
-        """整组验证后更新自有卡的本人商品绑定，保留合法分销关系。"""
-        access = CardAccess(self.session)
-        card = (await access.require_cards([card_id], user_id, lock=True))[0]
+    async def _replace_card_items_for_owner(self, card, user_id: int, item_ids) -> dict[str, int]:
+        """整张卡的明确替换：按单一归属用户重写本人绑定，保留合法分销关系。"""
         history = list((await self.session.execute(select(CardItemRelation).where(
-            CardItemRelation.card_id == card_id, CardItemRelation.user_id == user_id,
+            CardItemRelation.card_id == card.id, CardItemRelation.user_id == user_id,
         ).order_by(CardItemRelation.id).with_for_update().execution_options(populate_existing=True))).scalars().all())
-        preserved = preserved_card_item_ids(card_id, user_id, card.item_id, history)
+        preserved = preserved_card_item_ids(card.id, user_id, card.item_id, history)
         # 更新自有绑定只撤销合法 own 记录，但授权回退必须检查本人全部历史。
         rows = [row for row in history if row.source in (None, "own")
                 and row.dock_record_id in (None, 0)]
-        ids = await access.require_items(item_ids, user_id, preserved)
-        value = {"card_id": card_id, "source": "own", "dock_record_id": 0}
+        ids = await CardAccess(self.session).require_items(item_ids, user_id, preserved)
+        value = {"card_id": card.id, "source": "own", "dock_record_id": 0}
         pairs = [(item_id, value) for item_id in ids]
         await self._check_binding_conflicts(user_id, pairs)
         desired = set(ids)
@@ -191,24 +189,49 @@ class CardRelations:
         card.item_id = None
         # 此入口是整张卡的明确替换，不能把用户已移除的旧商品重新迁回。
         added = await self._upsert_bindings(user_id, pairs, preserve_legacy=False)
-        logger.info("卡券关联更新: user_id={}, card_id={}, added={}, removed={}", user_id, card_id, added, removed)
+        logger.info("卡券关联更新: user_id={}, card_id={}, added={}, removed={}", user_id, card.id, added, removed)
         return {"added": added, "removed": removed}
 
-    async def update_item_card_relations(self, item_id: str, user_id: int, card_relations=None) -> dict[str, int]:
-        """先验证商品和全部卡券来源，再替换本人关联，失败由调用方回滚。"""
+    async def update_card_item_relations(self, card_id: int, user_id: int, item_ids, *, is_admin: bool = False) -> dict[str, int]:
+        """整组验证后更新卡券的商品绑定；管理员可跨用户操作并按商品所有者落库。"""
         access = CardAccess(self.session)
-        await access.require_items([item_id], user_id)
+        card = (await access.require_cards([card_id], None if is_admin else user_id, lock=True))[0]
+        if not is_admin:
+            return await self._replace_card_items_for_owner(card, user_id, item_ids)
+        owners = await access.resolve_item_owners(item_ids)
+        # 已有关系也要参与替换，否则管理员移除商品时无法撤销对应绑定。
+        existing_owners = set((await self.session.execute(select(CardItemRelation.user_id).where(
+            CardItemRelation.card_id == card_id, CardItemRelation.user_id.isnot(None),
+        ))).scalars().all())
+        result = {"added": 0, "removed": 0}
+        for owner_id in sorted(set(owners.values()) | existing_owners):
+            owner_items = [item_id for item_id, owner in owners.items() if owner == owner_id]
+            part = await self._replace_card_items_for_owner(card, owner_id, owner_items)
+            result["added"] += part["added"]
+            result["removed"] += part["removed"]
+        return result
+
+    async def update_item_card_relations(self, item_id: str, user_id: int, card_relations=None, *, is_admin: bool = False) -> dict[str, int]:
+        """先验证商品和全部卡券来源，再替换关联；管理员按商品所有者代操作。"""
+        access = CardAccess(self.session)
+        if is_admin:
+            owner_id = (await access.resolve_item_owners([item_id]))[item_id]
+        else:
+            owner_id = user_id
+            await access.require_items([item_id], user_id)
         # 编号先校验但不持卡锁，再一次性按编号锁新旧并集，不能先锁新卡后追加旧卡。
         requested_cards = await access.require_cards(
             [value.get("card_id") for value in card_relations or []], None,
         )
         locked_card_ids = await self._lock_item_cards(
-            [item_id], user_id, [card.id for card in requested_cards],
+            [item_id], owner_id, [card.id for card in requested_cards],
         )
-        values = await access.validate_bindings(user_id, card_relations or [])
+        values = await access.validate_bindings(
+            owner_id, card_relations or [], allow_any_own_card=is_admin,
+        )
         pairs = [(item_id, value) for value in values]
-        await self._check_binding_conflicts(user_id, pairs)
-        rows = await self._lock_item_relations([item_id], user_id, locked_card_ids)
+        await self._check_binding_conflicts(owner_id, pairs)
+        rows = await self._lock_item_relations([item_id], owner_id, locked_card_ids)
         desired = {(value["card_id"], value["source"], value["dock_record_id"]) for value in values}
         removed = 0
         for row in rows:
@@ -216,22 +239,28 @@ class CardRelations:
             if not row.is_deleted and key not in desired:
                 row.is_deleted = True
                 removed += 1
-        await self._clear_legacy([item_id], user_id, locked_card_ids=locked_card_ids)
-        added = await self._upsert_bindings(user_id, pairs)
-        logger.info("商品卡券更新: user_id={}, item_id={}, added={}, removed={}", user_id, item_id, added, removed)
+        await self._clear_legacy([item_id], owner_id, locked_card_ids=locked_card_ids)
+        added = await self._upsert_bindings(owner_id, pairs)
+        logger.info("商品卡券更新: user_id={}, item_id={}, added={}, removed={}", owner_id, item_id, added, removed)
         return {"added": added, "removed": removed}
 
-    async def batch_bind_cards_to_items(self, user_id: int, card_ids, item_ids) -> dict[str, int]:
-        """验证全部自有卡券和商品后绑定；任何越权均使整组请求失败。"""
+    async def batch_bind_cards_to_items(self, user_id: int, card_ids, item_ids, *, is_admin: bool = False) -> dict[str, int]:
+        """验证全部卡券和商品后绑定；管理员按商品所有者代操作，任何越权均整组失败。"""
         access = CardAccess(self.session)
         cards = await access.require_cards(card_ids, None, lock=True)
-        # 自有卡券或公共卡券均可绑定；其余卡券一律拒绝
-        if any(card.user_id != user_id and not card.is_public for card in cards):
-            raise CardAccessError("卡券不存在或无权操作")
-        ids = await access.require_items(item_ids, user_id)
+        if is_admin:
+            owners = await access.resolve_item_owners(item_ids)
+        else:
+            owners = {item_id: user_id for item_id in await access.require_items(item_ids, user_id)}
+            # 自有卡券或公共卡券均可绑定；其余卡券一律拒绝
+            if any(card.user_id != user_id and not card.is_public for card in cards):
+                raise CardAccessError("卡券不存在或无权操作")
         values = [{"card_id": card.id, "source": "own", "dock_record_id": 0} for card in cards]
-        added = await self._upsert_bindings(user_id, list(product(ids, values)))
-        logger.info("卡券批量绑定: user_id={}, added={}", user_id, added)
+        added = 0
+        for owner_id in sorted(set(owners.values())):
+            owner_items = [item_id for item_id, owner in owners.items() if owner == owner_id]
+            added += await self._upsert_bindings(owner_id, list(product(owner_items, values)))
+        logger.info("卡券批量绑定: items={}, added={}", len(owners), added)
         return {"success_count": added, "fail_count": 0}
 
     async def delete_relations_by_card_id(self, card_id: int, user_id: int) -> int:
@@ -255,38 +284,52 @@ class CardRelations:
         """验证商品所有者后停用本人全部关联，同时清除本人旧字段。"""
         return await self.batch_delete_relations_by_item_ids([item_id], user_id)
 
-    async def delete_relation_by_card_and_item(self, card_id: int, item_id: str, user_id: int) -> bool:
-        """仅允许商品所有者撤销自己的指定关联，卡券内容保持原样。"""
-        await CardAccess(self.session).require_items([item_id], user_id)
-        locked_card_ids = await self._lock_item_cards([item_id], user_id, card_id=card_id)
-        await self._lock_item_relations([item_id], user_id, locked_card_ids, card_id=card_id)
+    async def delete_relation_by_card_and_item(self, card_id: int, item_id: str, user_id: int, *, is_admin: bool = False) -> bool:
+        """仅允许商品所有者撤销自己的指定关联，卡券内容保持原样；管理员按商品所有者代操作。"""
+        access = CardAccess(self.session)
+        if is_admin:
+            owner_id = (await access.resolve_item_owners([item_id]))[item_id]
+        else:
+            owner_id = user_id
+            await access.require_items([item_id], user_id)
+        locked_card_ids = await self._lock_item_cards([item_id], owner_id, card_id=card_id)
+        await self._lock_item_relations([item_id], owner_id, locked_card_ids, card_id=card_id)
         result = await self.session.execute(update(CardItemRelation).where(
             CardItemRelation.card_id == card_id, CardItemRelation.item_id == item_id,
-            CardItemRelation.user_id == user_id, not_deleted(CardItemRelation),
+            CardItemRelation.user_id == owner_id, not_deleted(CardItemRelation),
         ).values(is_deleted=True))
         legacy_removed = await self._clear_legacy(
-            [item_id], user_id, card_id, locked_card_ids=locked_card_ids,
+            [item_id], owner_id, card_id, locked_card_ids=locked_card_ids,
         )
         success = result.rowcount > 0 or legacy_removed > 0
         logger.info(
             "撤销卡券关联: user_id={}, card_id={}, item_id={}, relations_removed={}, legacy_removed={}, success={}",
-            user_id, card_id, item_id, result.rowcount, legacy_removed, success,
+            owner_id, card_id, item_id, result.rowcount, legacy_removed, success,
         )
         return success
 
-    async def batch_delete_relations_by_item_ids(self, item_ids, user_id: int) -> int:
-        """整组验证商品后软删除本人关联，不改动其他用户的同商品标识。"""
-        ids = await CardAccess(self.session).require_items(item_ids, user_id)
-        locked_card_ids = await self._lock_item_cards(ids, user_id)
-        await self._lock_item_relations(ids, user_id, locked_card_ids)
-        result = await self.session.execute(update(CardItemRelation).where(
-            CardItemRelation.item_id.in_(ids), CardItemRelation.user_id == user_id,
-            not_deleted(CardItemRelation),
-        ).values(is_deleted=True))
-        legacy_removed = await self._clear_legacy(ids, user_id, locked_card_ids=locked_card_ids)
+    async def batch_delete_relations_by_item_ids(self, item_ids, user_id: int, *, is_admin: bool = False) -> int:
+        """整组验证商品后软删除关联，不改动其他用户的同商品标识；管理员按商品所有者代操作。"""
+        access = CardAccess(self.session)
+        if is_admin:
+            owners = await access.resolve_item_owners(item_ids)
+        else:
+            owners = {item_id: user_id for item_id in await access.require_items(item_ids, user_id)}
+        removed = 0
+        ids = list(owners)
+        for owner_id in sorted(set(owners.values())):
+            owner_items = [item_id for item_id, owner in owners.items() if owner == owner_id]
+            locked_card_ids = await self._lock_item_cards(owner_items, owner_id)
+            await self._lock_item_relations(owner_items, owner_id, locked_card_ids)
+            result = await self.session.execute(update(CardItemRelation).where(
+                CardItemRelation.item_id.in_(owner_items), CardItemRelation.user_id == owner_id,
+                not_deleted(CardItemRelation),
+            ).values(is_deleted=True))
+            removed += result.rowcount
+            await self._clear_legacy(owner_items, owner_id, locked_card_ids=locked_card_ids)
         await self.session.flush()
         logger.info(
-            "清空商品卡券关联: user_id={}, item_ids={}, relations_removed={}, legacy_removed={}",
-            user_id, ids, result.rowcount, legacy_removed,
+            "清空商品卡券关联: item_ids={}, relations_removed={}",
+            ids, removed,
         )
-        return result.rowcount
+        return removed

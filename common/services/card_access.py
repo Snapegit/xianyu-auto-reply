@@ -116,6 +116,25 @@ class CardAccess:
             raise CardAccessError("商品不存在或无权操作")
         return ids
 
+    async def resolve_item_owners(self, item_ids) -> dict[str, int]:
+        """管理员代操作：校验商品全部存在并返回 item_id → 所有者ID。
+
+        仅用于管理员已通过角色校验的调用路径；普通用户路径仍走 require_items
+        的归属校验，避免把管理员作用域误用到普通请求。
+        """
+        ids = list(dict.fromkeys(item_ids))
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 64 for value in ids):
+            raise CardAccessError("商品编号不能为空且不能超过64个字符")
+        if not ids:
+            return {}
+        rows = (await self.session.execute(select(
+            XYCatalogItem.item_id, XYCatalogItem.owner_id,
+        ).where(XYCatalogItem.item_id.in_(ids)))).all()
+        owners = {item_id: owner_id for item_id, owner_id in rows if owner_id is not None}
+        if any(item_id not in owners for item_id in ids):
+            raise CardAccessError("商品不存在或无权操作")
+        return owners
+
     async def _lock_binding_docks(self, user_id: int, dock_ids) -> tuple[dict, dict]:
         """先探测链结构，再按一级、二级顺序锁读；结构并发变化时拒绝使用旧授权。"""
         if not dock_ids:
@@ -148,8 +167,12 @@ class CardAccess:
             raise CardAccessError("对接关系已被其他操作更新，请刷新后重试")
         return docks, {dock_id: dock for dock_id, dock in roots.items() if dock_id in parent_ids}
 
-    async def validate_bindings(self, user_id: int, card_relations) -> list[dict[str, Any]]:
-        """校验全部来源、卡券及对接链，去重后返回规范化的关联负载。"""
+    async def validate_bindings(self, user_id: int, card_relations, *, allow_any_own_card: bool = False) -> list[dict[str, Any]]:
+        """校验全部来源、卡券及对接链，去重后返回规范化的关联负载。
+
+        allow_any_own_card 仅由管理员代操作路径开启：自有来源不限制卡券归属，
+        但目标关联仍落在商品所有者名下；对接来源始终按商品所有者校验。
+        """
         normalized = []
         seen = set()
         for value in card_relations:
@@ -173,8 +196,8 @@ class CardAccess:
         for value in normalized:
             card = by_id[value["card_id"]]
             if value["source"] == "own":
-                # 公共卡券允许所有用户绑定到自己的商品
-                if card.user_id != user_id and not card.is_public:
+                # 公共卡券允许所有用户绑定到自己的商品；管理员代操作不限归属
+                if not allow_any_own_card and card.user_id != user_id and not card.is_public:
                     raise CardAccessError("卡券不存在或无权操作")
                 continue
             dock = docks.get(value["dock_record_id"])
