@@ -7,6 +7,8 @@
 FROM python:3.11-slim
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
+# apt 走国内镜像直连；经构建代理访问 USTC 会返回 503
+ENV NO_PROXY=mirrors.ustc.edu.cn no_proxy=mirrors.ustc.edu.cn
 ENV PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.playwright.dev
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
