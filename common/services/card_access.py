@@ -11,6 +11,8 @@ from common.models.card_item_relation import CardItemRelation
 from common.models.dock_record import DockRecord
 from common.models.xy_catalog_item import XYCatalogItem
 from common.db.query_conditions import not_deleted
+from common.services.dock_authorization import has_owner_disabled_dock, owner_disabled_dock_exists
+from common.services.dock_source_binding import get_dock_source_binding_error
 
 
 class CardAccessError(ValueError):
@@ -41,11 +43,13 @@ def dock_access_condition(dock=DockRecord):
         parent.level == 1,
         parent.status.is_(True),
         parent.owner_disabled == 0,
+        ~has_owner_disabled_dock(parent.user_id, parent.card_id),
         parent.allow_sub_dock.is_(True),
     ).correlate(Card, dock))
     return and_(
         not_deleted(Card), Card.is_dockable.is_(True), Card.enabled.is_(True),
         dock.card_id == Card.id, dock.status.is_(True), dock.owner_disabled == 0,
+        ~has_owner_disabled_dock(dock.user_id, dock.card_id),
         or_(dock.level == 1, and_(dock.level == 2, parent_valid)),
     )
 
@@ -167,8 +171,8 @@ class CardAccess:
             raise CardAccessError("对接关系已被其他操作更新，请刷新后重试")
         return docks, {dock_id: dock for dock_id, dock in roots.items() if dock_id in parent_ids}
 
-    async def validate_bindings(self, user_id: int, card_relations, *, allow_any_own_card: bool = False) -> list[dict[str, Any]]:
-        """校验全部来源、卡券及对接链，去重后返回规范化的关联负载。
+    async def validate_bindings(self, user_id: int, card_relations, *, allow_any_own_card: bool = False, require_dock_codes: bool = False) -> list[dict[str, Any]]:
+        """校验整组卡券关系；发货可在同一事务内锁读逐级对接码。
 
         allow_any_own_card 仅由管理员代操作路径开启：自有来源不限制卡券归属，
         但目标关联仍落在商品所有者名下；对接来源始终按商品所有者校验。
@@ -201,13 +205,25 @@ class CardAccess:
                     raise CardAccessError("卡券不存在或无权操作")
                 continue
             dock = docks.get(value["dock_record_id"])
+            if await owner_disabled_dock_exists(self.session, user_id, card.id):
+                raise CardAccessError("该卡券对接已被上级禁用，无法使用重复对接记录")
             level = 1 if value["source"] == "dock_l1" else 2
             if (dock is None or dock.card_id != card.id or dock.level != level
                     or not dock.status or dock.owner_disabled or not card.enabled or not card.is_dockable):
                 raise CardAccessError("对接记录不存在、已停用或无权使用该卡券")
+            parent = None
             if level == 2:
                 parent = parents.get(dock.parent_dock_id)
+                if parent is not None and await owner_disabled_dock_exists(self.session, parent.user_id, parent.card_id):
+                    raise CardAccessError("上级卡券对接已被禁用，无法使用重复对接记录")
                 if (parent is None or parent.card_id != card.id or parent.user_id != dock.source_user_id
                         or parent.level != 1 or not parent.status or parent.owner_disabled or not parent.allow_sub_dock):
                     raise CardAccessError("上级对接已停用或不允许下级使用")
+            if require_dock_codes:
+                error = await get_dock_source_binding_error(
+                    self.session, user_id, card.user_id, parent_user_id=parent.user_id if parent else None,
+                    lock=True,
+                )
+                if error:
+                    raise CardAccessError(error)
         return normalized

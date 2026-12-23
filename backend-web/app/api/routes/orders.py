@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from loguru import logger
 
 from app.api import deps
+from app.api.routes.order_sync import router as order_sync_router
 from common.models.user import User
 from common.schemas.common import ApiResponse
 from common.schemas.order import OrderOut
@@ -22,6 +23,7 @@ from sqlalchemy import select as order_select
 
 from common.utils.time_utils import safe_isoformat
 router = APIRouter(tags=["orders"])
+router.include_router(order_sync_router)
 
 
 class ManualDeliveryRequest(BaseModel):
@@ -35,11 +37,6 @@ class NoLogisticsDeliveryRequest(BaseModel):
 
 class CancelOrderRequest(BaseModel):
     order_no: str
-
-
-class FetchXianyuOrdersRequest(BaseModel):
-    """获取闲鱼订单请求"""
-    cookie_id: str | None = None
 
 
 class BatchDeleteOrdersRequest(BaseModel):
@@ -103,6 +100,7 @@ async def list_orders(
             delivery_send_status=delivery_send_status,
             page=page,
             page_size=page_size,
+            require_existing_account=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -174,74 +172,6 @@ async def list_orders(
     }
 
 
-@router.post("/fetch-xianyu")
-async def fetch_xianyu_orders(
-    request: FetchXianyuOrdersRequest,
-    current_user: User = Depends(deps.get_current_active_user),
-    account_service: AccountService = Depends(deps.get_account_service),
-    order_service: OrderService = Depends(deps.get_order_service),
-):
-    """获取闲鱼卖家订单并同步到数据库"""
-    owner_id, _ = resolve_owner_scope(current_user)
-
-    if request.cookie_id:
-        account = await account_service.get_account_for_user(owner_id, request.cookie_id)
-        if not account:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
-        accounts = [account]
-    else:
-        accounts = await account_service.list_accounts(owner_id)
-        inactive_statuses = {"inactive", "disabled", "suspended", "deleted"}
-        accounts = [acc for acc in accounts if (acc.status or "active") not in inactive_statuses]
-
-    if not accounts:
-        return {
-            "success": True,
-            "message": "没有可同步的账号",
-            "data": {
-                "total_fetched": 0,
-                "new_inserted": 0,
-                "updated": 0,
-                "failed": 0,
-                "accounts_processed": 0,
-                "errors": [],
-            },
-        }
-
-    total_fetched = 0
-    new_inserted = 0
-    updated = 0
-    failed = 0
-    errors: list[str] = []
-
-    for account in accounts:
-        try:
-            logger.info(f"开始同步闲鱼订单: account_id={account.account_id}")
-            result = await order_service.fetch_xianyu_orders(account)
-            total_fetched += result.get("total_fetched", 0)
-            new_inserted += result.get("new_inserted", 0)
-            updated += result.get("updated", 0)
-            failed += result.get("failed", 0)
-            for error in result.get("errors", []):
-                errors.append(f"{account.account_id}: {error}")
-        except Exception as e:
-            logger.error(f"同步闲鱼订单失败: account_id={account.account_id}, error={e}")
-            errors.append(f"{account.account_id}: {str(e)}")
-
-    return {
-        "success": True,
-        "message": f"同步完成，共处理 {len(accounts)} 个账号",
-        "data": {
-            "total_fetched": total_fetched,
-            "new_inserted": new_inserted,
-            "updated": updated,
-            "failed": failed,
-            "accounts_processed": len(accounts),
-            "errors": errors,
-        },
-    }
-
-
 @router.get("/{order_no}")
 async def get_order_detail(
     order_no: str,
@@ -250,7 +180,7 @@ async def get_order_detail(
     order_service: OrderService = Depends(deps.get_order_service),
 ):
     """获取订单详情，管理员可查看所有订单"""
-    order = await order_service.get_order_by_id(order_no)
+    order = await order_service.get_order_by_id(order_no, require_existing_account=True)
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订单不存在")
 
@@ -262,7 +192,9 @@ async def get_order_detail(
     if refresh and order.account_id:
         try:
             account_result = await order_service.session.execute(
-                order_select(XYAccount).where(XYAccount.account_id == order.account_id)
+                order_select(XYAccount).where(
+                    XYAccount.account_id == order.account_id, XYAccount.owner_id == order.owner_id,
+                )
             )
             account = account_result.scalar_one_or_none()
             if account and account.cookie:
@@ -272,9 +204,11 @@ async def get_order_detail(
                     buyer_id=order.buyer_id,
                 )
                 order_service.session.expire_all()
-                order = await order_service.get_order_by_id(order_no)
+                order = await order_service.get_order_by_id(order_no, require_existing_account=True)
         except Exception as e:
             logger.warning(f"刷新订单详情失败，返回本地数据: order_no={order_no}, error={e}")
+        if order is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订单不存在")
 
     spec_parts = [part for part in [order.spec_name, order.spec_value] if part]
     sku_info = " / ".join(spec_parts) if spec_parts else None

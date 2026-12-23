@@ -28,12 +28,19 @@ from common.db.default_publish_addresses import (
 )
 from common.db.auto_relist_schema import ensure_auto_relist_schema
 from common.db.advertisement_schema import ensure_advertisement_schema
+from common.db.order_full_sync_schema import ensure_order_full_sync_schema
+from common.db.site_message_template_schema import ensure_site_message_template_schema
 from common.db.delivery_timeout_schema import ensure_delivery_timeout_index
 from common.db.scheduled_publish_rule_schema import ensure_scheduled_publish_rule_schema
 from common.db.payment_schema import ensure_payment_schema
+from common.db.fund_flow_schema import ensure_fund_flow_schema
+from common.db.login_session_schema import ensure_login_session_schema
 from common.db.item_query_indexes import ensure_item_query_indexes
 from common.db.api_keyword_schema import ensure_api_keyword_schema
 from common.db.user_role_dictionary import ensure_user_role_dictionary
+from common.db.user_status_dictionary import ensure_user_status_dictionary
+from common.db.user_login_log_dictionary import ensure_user_login_result_dictionary
+from common.db.user_anomaly_dictionary import ensure_user_anomaly_dictionary
 from common.db.notification_schema import ensure_notification_schema
 from common.db.card_schema import ensure_card_schema
 from common.db.auth_security_schema import ensure_auth_security_schema
@@ -541,6 +548,7 @@ class DatabaseInitializer:
                 email VARCHAR(255) NOT NULL UNIQUE COMMENT '邮箱',
                 phone VARCHAR(32) COMMENT '手机号',
                 password_hash VARCHAR(255) NOT NULL COMMENT '密码哈希',
+                login_session_version VARCHAR(64) NULL COMMENT '登录会话版本，退出登录后撤销旧令牌',
                 status ENUM('ACTIVE', 'INACTIVE', 'SUSPENDED', 'DELETED') DEFAULT 'ACTIVE' COMMENT '用户状态',
                 role ENUM('ADMIN', 'OPERATOR', 'MEMBER') DEFAULT 'MEMBER' COMMENT '用户角色',
                 account_limit INT DEFAULT NULL COMMENT '可添加账号数量',
@@ -630,13 +638,8 @@ class DatabaseInitializer:
                 account_id BIGINT COMMENT '关联账号ID',
                 keyword VARCHAR(120) NOT NULL COMMENT '关键词',
                 reply_content TEXT COMMENT '回复内容',
-                reply_type VARCHAR(32) COMMENT '回复类型(text/image/external_contact)',
+                reply_type VARCHAR(32) COMMENT '回复类型(text/image)',
                 image_url VARCHAR(512) COMMENT '图片URL',
-                location_name VARCHAR(255) COMMENT '站外联系方式定位名称',
-                location_longitude VARCHAR(32) COMMENT '站外联系方式经度',
-                location_latitude VARCHAR(32) COMMENT '站外联系方式纬度',
-                location_title VARCHAR(128) COMMENT '站外联系方式位置标题',
-                location_subtitle VARCHAR(255) COMMENT '站外联系方式位置副标题',
                 item_id VARCHAR(64) COMMENT '商品ID',
                 priority INT DEFAULT 100 COMMENT '优先级',
                 is_active TINYINT(1) DEFAULT 1 COMMENT '是否启用',
@@ -758,16 +761,11 @@ class DatabaseInitializer:
                 account_id VARCHAR(80) NOT NULL COMMENT '账号标识',
                 item_id VARCHAR(64) DEFAULT NULL COMMENT '商品ID(空为账号默认回复)',
                 enabled TINYINT(1) DEFAULT 0 COMMENT '是否启用',
-                reply_type VARCHAR(32) DEFAULT 'text' COMMENT '回复类型：text-文本，api-接口，external_contact-站外联系方式',
+                reply_type VARCHAR(32) DEFAULT 'text' COMMENT '回复类型：text-文本，api-接口',
                 reply_content TEXT COMMENT '回复内容',
                 reply_image VARCHAR(512) COMMENT '回复图片URL',
                 api_url VARCHAR(1024) DEFAULT NULL COMMENT 'API地址(reply_type=api时POST此地址)',
                 api_timeout INT DEFAULT 80 COMMENT 'API请求超时时间(秒)',
-                location_name VARCHAR(255) DEFAULT NULL COMMENT '站外联系方式定位名称',
-                location_longitude VARCHAR(32) DEFAULT NULL COMMENT '站外联系方式经度',
-                location_latitude VARCHAR(32) DEFAULT NULL COMMENT '站外联系方式纬度',
-                location_title VARCHAR(128) DEFAULT NULL COMMENT '站外联系方式位置标题',
-                location_subtitle VARCHAR(255) DEFAULT NULL COMMENT '站外联系方式位置副标题',
                 reply_once TINYINT(1) DEFAULT 0 COMMENT '只回复一次',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
@@ -1017,6 +1015,7 @@ class DatabaseInitializer:
                 total_amount VARCHAR(32) COMMENT '广告总金额',
                 is_deleted TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否删除：0-正常，1-已删除',
                 status ENUM('unpaid', 'pending', 'approved') DEFAULT 'unpaid' COMMENT '审核状态',
+                admin_expire_date_override TINYINT(1) NOT NULL DEFAULT 0 COMMENT '管理员是否手动指定到期日期',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
                 INDEX idx_user_id (user_id),
@@ -1359,7 +1358,8 @@ class DatabaseInitializer:
             CREATE TABLE IF NOT EXISTS xy_fund_flows (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键ID',
                 user_id BIGINT NOT NULL COMMENT '用户ID',
-                type VARCHAR(32) NOT NULL COMMENT '流水类型：income-收入，expense-支出',
+                scene VARCHAR(64) DEFAULT NULL COMMENT '流水类型：资金变动触发场景字典值，历史未记录为空',
+                type VARCHAR(32) NOT NULL COMMENT '收支类型：income-收入，expense-支出，fee-手续费',
                 amount VARCHAR(32) NOT NULL COMMENT '发生额',
                 balance_before VARCHAR(32) NOT NULL COMMENT '发生前余额',
                 balance_after VARCHAR(32) NOT NULL COMMENT '发生后余额',
@@ -2085,13 +2085,6 @@ class DatabaseInitializer:
     
     # 字段迁移定义：表名 -> [(字段名, 字段定义, 在哪个字段后面)]
     COLUMN_MIGRATIONS = {
-        "xy_keyword_rules": [
-            ("location_name", "VARCHAR(255) DEFAULT NULL COMMENT '站外联系方式定位名称'", "image_url"),
-            ("location_longitude", "VARCHAR(32) DEFAULT NULL COMMENT '站外联系方式经度'", "location_name"),
-            ("location_latitude", "VARCHAR(32) DEFAULT NULL COMMENT '站外联系方式纬度'", "location_longitude"),
-            ("location_title", "VARCHAR(128) DEFAULT NULL COMMENT '站外联系方式位置标题'", "location_latitude"),
-            ("location_subtitle", "VARCHAR(255) DEFAULT NULL COMMENT '站外联系方式位置副标题'", "location_title"),
-        ],
         "xy_recharge_orders": [
             ("order_type", "VARCHAR(20) NOT NULL DEFAULT 'recharge' COMMENT '订单类型：recharge-余额充值，ad-广告申请付款'", "amount"),
             ("channel", "VARCHAR(16) NOT NULL DEFAULT 'alipay' COMMENT '支付渠道：alipay-支付宝当面付，zzcode-码支付'", "order_type"),
@@ -2283,14 +2276,9 @@ class DatabaseInitializer:
         "xy_default_replies": [
             ("item_id", "VARCHAR(64) DEFAULT NULL COMMENT '商品ID'", "account_id"),
             ("reply_image", "VARCHAR(512) COMMENT '回复图片URL'", "reply_content"),
-            ("reply_type", "VARCHAR(32) DEFAULT 'text' COMMENT '回复类型：text-文本，api-接口，external_contact-站外联系方式'", "enabled"),
+            ("reply_type", "VARCHAR(32) DEFAULT 'text' COMMENT '回复类型：text-文本，api-接口'", "enabled"),
             ("api_url", "VARCHAR(1024) DEFAULT NULL COMMENT 'API地址(reply_type=api时POST此地址)'", "reply_image"),
             ("api_timeout", "INT DEFAULT 80 COMMENT 'API请求超时时间(秒)'", "api_url"),
-            ("location_name", "VARCHAR(255) DEFAULT NULL COMMENT '站外联系方式定位名称'", "api_timeout"),
-            ("location_longitude", "VARCHAR(32) DEFAULT NULL COMMENT '站外联系方式经度'", "location_name"),
-            ("location_latitude", "VARCHAR(32) DEFAULT NULL COMMENT '站外联系方式纬度'", "location_longitude"),
-            ("location_title", "VARCHAR(128) DEFAULT NULL COMMENT '站外联系方式位置标题'", "location_latitude"),
-            ("location_subtitle", "VARCHAR(255) DEFAULT NULL COMMENT '站外联系方式位置副标题'", "location_title"),
         ],
         "xy_default_reply_records": [
             ("item_id", "VARCHAR(64) DEFAULT NULL COMMENT '商品ID'", "account_id"),
@@ -2345,6 +2333,14 @@ class DatabaseInitializer:
                     # 1. 创建所有表
                     await self.create_all_tables()
 
+                    # 认证统一依赖会话版本；缺列时禁止启动，不修改历史用户凭证。
+                    async with ddl_connection() as conn:
+                        await ensure_login_session_schema(conn)
+
+                    # 所有写流水服务依赖场景字段，只由 Backend-Web 补齐，保留历史记录。
+                    async with ddl_connection() as conn:
+                        await ensure_fund_flow_schema(conn)
+
                     # 安全配置按分组管理；只补字段、缺失配置和迁移分组，保留已有键值。
                     async with ddl_connection() as conn:
                         await ensure_auth_security_schema(conn)
@@ -2367,6 +2363,14 @@ class DatabaseInitializer:
                     # 首页广告类型与支付关联独立迁移，只追加字段及初始化项。
                     async with ddl_connection() as conn:
                         await ensure_advertisement_schema(conn)
+
+                    # 站内信模板及通知结构只由 Backend-Web 启动入口补齐，保留历史记录。
+                    async with ddl_connection() as conn:
+                        await ensure_site_message_template_schema(conn)
+
+                    # 补单幂等和执行结果依赖持久回执，不使用 Redis 缓存作最终记录。
+                    async with ddl_connection() as conn:
+                        await ensure_order_full_sync_schema(conn)
 
                     # 支付表结构是回调入账和幂等处理的前置条件，缺失时禁止带病启动。
                     async with ddl_connection() as conn:
@@ -2494,6 +2498,13 @@ class DatabaseInitializer:
             ("payment_target_kind", "qrcode", "二维码", 10),
             ("payment_target_kind", "payurl", "支付链接", 20),
             ("payment_target_kind", "urlscheme", "应用协议链接", 30),
+            # 全量补单：服务端返回业务说明，任务状态中文名称统一登记。
+            ("order_full_sync_state", "queued", "等待启动", 10),
+            ("order_full_sync_state", "running", "同步中", 20),
+            ("order_full_sync_state", "completed", "已完成", 30),
+            ("order_full_sync_state", "partial", "部分完成", 40),
+            ("order_full_sync_state", "failed", "失败", 50),
+            ("order_full_sync_state", "interrupted", "已中断", 60),
             # 通知事件类型：网页展示名称和后端允许值统一由字典维护。
             (NOTIFICATION_TYPE_DICTIONARY, "chat", "聊天消息", 10),
             (NOTIFICATION_TYPE_DICTIONARY, "delivery", "自动发货", 20),
@@ -2502,6 +2513,9 @@ class DatabaseInitializer:
         )
         async with ddl_connection() as conn:
             await ensure_user_role_dictionary(conn)
+            await ensure_user_status_dictionary(conn)
+            await ensure_user_login_result_dictionary(conn)
+            await ensure_user_anomaly_dictionary(conn)
             for dict_type, dict_value, dict_label, sort_order in items:
                 await conn.execute(
                     text(
@@ -2583,22 +2597,6 @@ class DatabaseInitializer:
                         result = await conn.execute(check_sql)
                         exists = result.scalar() > 0
 
-                        # Existing installations may have the original VARCHAR(16) reply type.
-                        # Expand it before storing external_contact.
-                        if exists and table_name == "xy_default_replies" and col_name == "reply_type":
-                            length_result = await conn.execute(text("""
-                                SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS
-                                WHERE TABLE_SCHEMA = DATABASE()
-                                AND TABLE_NAME = 'xy_default_replies'
-                                AND COLUMN_NAME = 'reply_type'
-                            """))
-                            current_length = length_result.scalar()
-                            if current_length and current_length < 32:
-                                await conn.execute(text(
-                                    "ALTER TABLE xy_default_replies MODIFY COLUMN reply_type VARCHAR(32) DEFAULT 'text' COMMENT 'reply type'"
-                                ))
-                                logger.info("Expanded xy_default_replies.reply_type to VARCHAR(32)")
-                        
                         if not exists:
                             # 添加字段
                             try:

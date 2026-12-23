@@ -34,7 +34,6 @@ from common.utils.xianyu_message_parser import (
 from common.utils.xianyu_official_accounts import (
     is_xianyu_official_robot_user,
     is_xianyu_system_notification_user,
-    message_targets_official_robot,
     normalize_goofish_user_id,
 )
 from app.services.xianyu.connection_manager import ConnectionManager, ConnectionState
@@ -42,6 +41,7 @@ from app.services.xianyu.connection_errors import (
     is_network_connection_error, is_token_or_session_failure,
 )
 from app.services.xianyu.lwp_responses import LwpResponses
+from app.services.xianyu.order_dock_delivery import DockDeliveryBlocked
 from app.services.xianyu.token_manager import TokenManager
 
 # 配置常量
@@ -885,6 +885,11 @@ class XianyuAsync:
                                                     freeshipping_result = await self.auto_delivery_handler.auto_freeshipping(
                                                         order_no, order_item_id, order_buyer_id
                                                     )
+                                                    if (freeshipping_result or {}).get('dock_binding_blocked'):
+                                                        await self.auto_delivery_handler._update_delivery_fail_reason(
+                                                            order_no, freeshipping_result['error'],
+                                                        )
+                                                        return
                                                     if freeshipping_result and freeshipping_result.get('success'):
                                                         pre_check['platform_shipping_confirmed'] = True
                                                         success_msg = freeshipping_result.get('message', '')
@@ -1645,6 +1650,11 @@ class XianyuAsync:
                                 freeshipping_result = await self.auto_delivery_handler.auto_freeshipping(
                                     order_id, item_id, send_user_id
                                 )
+                                if (freeshipping_result or {}).get('dock_binding_blocked'):
+                                    await self.auto_delivery_handler._update_delivery_fail_reason(
+                                        order_id, freeshipping_result['error'],
+                                    )
+                                    return
 
                                 # 检查是否是"已发货成功"的响应
                                 if freeshipping_result and freeshipping_result.get('success'):
@@ -2120,55 +2130,6 @@ class XianyuAsync:
                 "error_message": str(e),
             }
 
-    async def send_raw_message(self, websocket, message: dict):
-        """将远程接口返回的完整 LWP JSON 原样转发到闲鱼 WebSocket。"""
-        if not isinstance(message, dict):
-            return {
-                "success": False,
-                "mode": "external_contact",
-                "error_message": "远程位置接口未返回有效消息报文",
-            }
-
-        if message_targets_official_robot(message):
-            error_message = "禁止向闲鱼官方机器人发送消息"
-            logger.warning(f"【{self.cookie_id}】{error_message}: mode=external_contact")
-            return {
-                "success": False,
-                "mode": "external_contact",
-                "error_message": error_message,
-            }
-
-        headers = message.get("headers")
-        raw_mid = headers.get("mid") if isinstance(headers, dict) else None
-        mid = str(raw_mid) if isinstance(raw_mid, str) or type(raw_mid) is int else None
-        send_future = None
-        try:
-            # 这里只序列化远程返回对象，不补充或修改任何 LWP 字段。
-            msg_str = json.dumps(message, ensure_ascii=False)
-            if mid:
-                send_future = self._lwp_responses.register(websocket, mid)
-
-            await websocket.send(msg_str)
-            logger.info(f"【{self.cookie_id}】已转发远程位置消息报文: mid={mid or 'unknown'}")
-            return {
-                "success": True,
-                "mode": "external_contact",
-                "mid": mid,
-                "send_future": send_future,
-            }
-        except asyncio.CancelledError:
-            self.discard_message_send_response(send_future, mid)
-            raise
-        except Exception as exc:
-            self.discard_message_send_response(send_future, mid)
-            logger.exception("【{}】转发远程位置消息报文失败: mid={}", self.cookie_id, mid)
-            return {
-                "success": False,
-                "mode": "external_contact",
-                "mid": mid,
-                "error_message": str(exc),
-            }
-
     async def wait_send_reject_reason(
         self,
         send_future: "asyncio.Future",
@@ -2615,7 +2576,9 @@ class XianyuAsync:
         
         return (None, None)
     
-    async def send_image_msg(self, websocket, chat_id: str, send_user_id: str, image_url: str, card_id: int = None, keyword: str = None, default_reply_item_id = None, image_index: int = None):
+    async def send_image_msg(self, websocket, chat_id: str, send_user_id: str, image_url: str, card_id: int = None,
+                             keyword: str = None, default_reply_item_id=None, image_index: int = None,
+                             *, before_send=None):
         """发送图片消息（参照旧框架实现）
         
         支持:
@@ -2634,6 +2597,7 @@ class XianyuAsync:
                 - "": 更新账号级别的默认回复图片
                 - 具体值: 更新指定商品的默认回复图片
             image_index: 多图片索引（可选，用于更新卡券多图片列表中指定索引的URL）
+            before_send: 可选代销发货授权回调，在图片处理后、写入 WebSocket 前执行。
         """
         if is_xianyu_official_robot_user(send_user_id):
             error_message = "禁止向闲鱼官方机器人发送消息"
@@ -2823,6 +2787,8 @@ class XianyuAsync:
             # 打印完整的发送消息用于调试
             logger.debug(f"【{self.cookie_id}】发送图片WebSocket消息: {json.dumps(msg, ensure_ascii=False)[:500]}...")
             
+            if before_send is not None:
+                await before_send()
             await websocket.send(json.dumps(msg))
             logger.info(f"【{self.cookie_id}】发送图片消息成功: {cdn_url}")
             return {
@@ -2831,6 +2797,8 @@ class XianyuAsync:
                 "image_url": cdn_url,
                 "original_image_url": image_url,
             }
+        except DockDeliveryBlocked:
+            raise
         except Exception as e:
             logger.error(f"【{self.cookie_id}】发送图片消息失败: {e}")
             return {

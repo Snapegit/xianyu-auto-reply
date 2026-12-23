@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.session import async_session_maker
 from common.models.xy_account import XYAccount
 from common.models.ai_chat_message import AIChatMessage
+from app.services.xianyu.ai_reply_context import build_enriched_context
 from app.services.xianyu.resource_manager import pause_manager
 from common.services.ai_pre_reply_settings import read_ai_pre_reply_settings
 from common.services.ai_provider_service import (
@@ -708,6 +709,23 @@ class AIReplyEngine:
             logger.error(f"Anthropic API调用失败: {e}")
             raise
 
+    async def _build_enriched_context(
+        self,
+        chat_id: str,
+        cookie_id: str,
+        current_message: str,
+        fallback_context: list[dict[str, Any]],
+        db_session: AsyncSession,
+        *,
+        buyer_id: str = "",
+        item_id: str = "",
+    ) -> tuple[str, str]:
+        """委托只读上下文模块，返回真实历史和交易状态；可选参数保持旧调用兼容。"""
+        return await build_enriched_context(
+            db_session, chat_id=chat_id, account_id=cookie_id, current_message=current_message,
+            fallback_context=fallback_context, buyer_id=buyer_id, item_id=item_id,
+        )
+
     async def generate_reply(
         self,
         message: str,
@@ -816,7 +834,7 @@ class AIReplyEngine:
                 
                 # 获取对话历史
                 context_stmt = (
-                    select(AIChatMessage.role, AIChatMessage.content)
+                    select(AIChatMessage.role, AIChatMessage.content, AIChatMessage.created_at)
                     .where(
                         AIChatMessage.chat_id == chat_id,
                         AIChatMessage.cookie_id == cookie_id,
@@ -826,7 +844,7 @@ class AIReplyEngine:
                 )
                 context_result = await db_session.execute(context_stmt)
                 context_rows = context_result.all()
-                context = [{"role": row[0], "content": row[1]} for row in reversed(context_rows)]
+                context = [{"role": row[0], "content": row[1], "created_at": row[2]} for row in reversed(context_rows)]
                 
                 # 获取议价次数
                 bargain_stmt = (
@@ -865,12 +883,13 @@ class AIReplyEngine:
                         
                         return refuse_reply
                 
-                # 构建提示词
+                # 构建提示词（strict=False 允许字符串内包含粘贴带入的换行等控制字符）
                 custom_prompts = settings.get("custom_prompts", "")
                 if isinstance(custom_prompts, str) and custom_prompts:
                     try:
-                        custom_prompts = json.loads(custom_prompts)
-                    except Exception:
+                        custom_prompts = json.loads(custom_prompts, strict=False)
+                    except Exception as e:
+                        logger.warning(f"【{cookie_id}】解析 custom_prompts JSON 失败，回退默认提示词: {e}")
                         custom_prompts = {}
                 elif not isinstance(custom_prompts, dict):
                     custom_prompts = {}
@@ -891,10 +910,16 @@ class AIReplyEngine:
                 
                 logger.info(f"[AI回复] 商品信息构建完成: {item_desc}")
                 
-                # 构建对话历史
-                context_str = "\n".join([
-                    f"{msg['role']}: {msg['content']}" for msg in context[-10:]
-                ])
+                # 构建包含系统交易状态、自动发货与店主人工回复的完整对话历史
+                context_str, trade_status_desc = await self._build_enriched_context(
+                    chat_id=chat_id,
+                    cookie_id=cookie_id,
+                    current_message=message,
+                    fallback_context=context,
+                    db_session=db_session,
+                    buyer_id=user_id,
+                    item_id=item_id,
+                )
                 
                 # 构建用户消息
                 max_bargain_rounds = settings.get("max_bargain_rounds", 3)
@@ -903,6 +928,8 @@ class AIReplyEngine:
                 
                 user_prompt = f"""商品信息：
 {item_desc}
+
+当前交易状态：{trade_status_desc}
 
 对话历史：
 {context_str}

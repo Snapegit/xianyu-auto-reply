@@ -1,9 +1,7 @@
 /** 个人设置基础内容，复用原页面的账户、余额及分销界面。 */
 import { User, Wallet, Plus, Key, Link2, Copy, RotateCcw, Save, Package, ScrollText, ArrowUpFromLine, QrCode, CalendarClock } from 'lucide-react'
-import { getSystemSettings } from '@/api/settings'
-import { ButtonLoading } from '@/components/common/Loading'
+import { ButtonLoading, Loading } from '@/components/common/Loading'
 import { PasswordInput } from '@/components/common/PasswordInput'
-import { useUIStore } from '@/store/uiStore'
 import type { usePersonalSettingsData } from './usePersonalSettingsData'
 import type { usePersonalFinance } from './usePersonalFinance'
 
@@ -27,10 +25,11 @@ const isExpiredTime = (value?: string | null): boolean => {
 }
 
 export function PersonalBasicSettings({ settings, finance }: PersonalBasicSettingsProps) {
-  const { addToast } = useUIStore()
   const {
     user,
     balance,
+    withdrawFeeRate,
+    withdrawFeeError,
     expireAt,
     setShowRenew,
     setShowFundFlowModal,
@@ -72,7 +71,7 @@ export function PersonalBasicSettings({ settings, finance }: PersonalBasicSettin
     handleSaveContact,
     handleChangePassword
   } = settings
-  const { setShowQrcodeModal, withdrawing, setWithdrawMinAmount, setWithdrawAmount, setShowWithdrawModal, openSettlementModal } = finance
+  const { setShowQrcodeModal, withdrawing, checkingWithdrawal, openWithdrawModal, openSettlementModal } = finance
   return (
     <>
       <div className="vben-card">
@@ -128,7 +127,12 @@ export function PersonalBasicSettings({ settings, finance }: PersonalBasicSettin
       </div>
 
       {/* 余额管理 */}
-      <div className="vben-card">
+      <div className="vben-card relative" aria-busy={checkingWithdrawal}>
+        {checkingWithdrawal && (
+          <div role="status" className="absolute inset-0 z-10 flex items-center justify-center rounded-lg bg-white/80 dark:bg-slate-900/80">
+            <Loading text="正在检查提现设置…" />
+          </div>
+        )}
         <div className="vben-card-header flex items-center justify-between">
           <h2 className="vben-card-title">
             <Wallet className="w-4 h-4" />
@@ -150,22 +154,8 @@ export function PersonalBasicSettings({ settings, finance }: PersonalBasicSettin
               收款码管理
             </button>
             <button
-              onClick={async () => {
-                if (!paymentQrcode) {
-                  addToast({ type: 'warning', message: '请先上传收款码' })
-                  return
-                }
-                // 获取最低提现金额
-                try {
-                  const sysResult = await getSystemSettings()
-                  if (sysResult.success && sysResult.data) {
-                    setWithdrawMinAmount(sysResult.data['withdraw.min_amount'] || '')
-                  }
-                } catch { /* 获取失败不阻断流程 */ }
-                setWithdrawAmount('')
-                setShowWithdrawModal(true)
-              }}
-              disabled={withdrawing}
+              onClick={openWithdrawModal}
+              disabled={withdrawing || checkingWithdrawal}
               className="btn-ios-secondary text-sm"
             >
               {withdrawing ? <ButtonLoading /> : <ArrowUpFromLine className="w-4 h-4" />}
@@ -195,6 +185,14 @@ export function PersonalBasicSettings({ settings, finance }: PersonalBasicSettin
                 ¥{balance || '0.00'}
               </div>
               <p className="text-xs text-gray-500 mt-1">点击"余额充值"按钮可通过支付宝扫码充值</p>
+              <div className="mt-3">
+                <label className="input-label">提现手续费</label>
+                <p role={withdrawFeeError ? 'alert' : undefined} className={withdrawFeeError
+                  ? 'text-sm text-red-600 dark:text-red-400'
+                  : 'text-sm text-slate-700 dark:text-slate-300'}>
+                  {withdrawFeeError || (withdrawFeeRate === null ? '读取中…' : withdrawFeeRate === '' ? '未配置' : `${withdrawFeeRate}%`)}
+                </p>
+              </div>
             </div>
             <div>
               <label className="input-label">收款码</label>

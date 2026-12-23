@@ -12,9 +12,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from app.services.agent_pickup_settings import AGENT_PICKUP_ENABLED_KEY
 from app.services.payment_config_service import (
     CHANNEL_ZZCODE,
     VALID_CHANNELS,
+    WITHDRAW_DISABLED_KEY,
     normalize_pay_types,
 )
 from app.services.system_setting_service import SENSITIVE_KEYS, SystemSettingService
@@ -34,6 +36,8 @@ from common.services.remote_token_api import (
     validate_remote_token_settings,
 )
 from common.services.system_setting_validation import (
+    WITHDRAW_FEE_RATE_KEY,
+    normalize_withdraw_fee_rate,
     parse_boolean_setting,
     parse_log_retention_days,
     validate_business_setting,
@@ -107,6 +111,11 @@ def _normalize_email_setting(key: str, value: str) -> tuple[str, str | None]:
 def _normalize_setting_value(key: str, raw_value: str) -> tuple[str, str | None]:
     """规范化并校验单个设置值，不处理需要完整目标状态的跨字段约束。"""
     value = str(raw_value or "")
+    if key == WITHDRAW_FEE_RATE_KEY:
+        try:
+            return normalize_withdraw_fee_rate(value), None
+        except ValueError as exc:
+            return value, str(exc)
     if key in AUTH_SECURITY_DEFAULTS:
         try:
             return normalize_security_setting(key, value), None
@@ -114,6 +123,14 @@ def _normalize_setting_value(key: str, raw_value: str) -> tuple[str, str | None]
             return value, str(exc)
     if key == REGISTRATION_ENABLED_KEY:
         value = "true" if parse_boolean_setting(raw_value) else "false"
+    if key == AGENT_PICKUP_ENABLED_KEY:
+        value = value.strip().lower()
+        if value not in {"true", "false"}:
+            return value, "代理提货链接开关仅接受开启或关闭"
+    if key == WITHDRAW_DISABLED_KEY:
+        value = value.strip().lower()
+        if value not in {"true", "false"}:
+            return value, "禁止提现开关仅接受开启或关闭"
     if key in _TRIMMED_SETTING_KEYS:
         value = value.strip()
 

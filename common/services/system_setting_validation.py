@@ -8,12 +8,19 @@
 """
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
 
 from common.utils.email_utils import normalize_email_address
 
-
 _TRUE_SETTING_VALUES = {"true", "1", "yes", "on"}
+RECHARGE_REGISTRATION_ENABLED_KEY = "user.recharge_registration_enabled"
+RECHARGE_REGISTRATION_AMOUNT_KEY = "user.recharge_registration_amount"
+WITHDRAW_FEE_RATE_KEY = "withdraw.fee_rate"
+
+
+class RechargeRegistrationSettingError(ValueError):
+    """充值注册开关或金额不满足配置约束。"""
 
 
 def parse_boolean_setting(raw_value: object) -> bool:
@@ -84,3 +91,38 @@ def validate_business_setting(key: str, raw_value: str) -> str | None:
     if key == "user.register_default_days" and value and (not value.isdigit() or int(value) <= 0):
         return "注册默认天数必须为正整数，留空表示不设置到期日"
     return None
+
+
+def normalize_withdraw_fee_rate(raw_value: str) -> str:
+    """校验并去除提现手续费百分比的首尾空格，不换算、不舍入。
+
+    Args:
+        raw_value: 设置字符串，空字符串表示未配置。
+    Returns:
+        0 到 100 之间、最多两位小数的百分比字符串；非法值抛出 ValueError。
+    """
+    value = raw_value.strip()
+    if not value:
+        return ""
+    if (validate_decimal_setting(value, field_name="提现手续费")
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", value)
+            or Decimal(value) > 100):
+        raise ValueError("提现手续费必须为0到100之间的百分比，且最多保留两位小数")
+    return value
+
+
+def normalize_recharge_registration_settings(enabled_value: str, amount_value: str) -> dict[str, str]:
+    """校验最终的充值注册开关和金额，返回可保存的布尔值与两位小数金额。"""
+    enabled = parse_boolean_setting(enabled_value)
+    amount = amount_value.strip()
+    if enabled and not amount:
+        raise RechargeRegistrationSettingError("开启充值注册后，请填写充值金额")
+    if amount:
+        error = validate_decimal_setting(amount, field_name="充值金额", strictly_positive=True)
+        if error or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", amount):
+            raise RechargeRegistrationSettingError("充值金额必须大于0，且最多保留两位小数")
+        amount = format(Decimal(amount), ".2f")
+    return {
+        RECHARGE_REGISTRATION_ENABLED_KEY: "true" if enabled else "false",
+        RECHARGE_REGISTRATION_AMOUNT_KEY: amount,
+    }

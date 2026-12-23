@@ -63,7 +63,12 @@ const AUTH_FOOTER_AD_SETTING_KEYS: Array<keyof AuthFooterAdSettings> = [
   'auth.footer_ad_html',
 ]
 
-const BOOLEAN_SYSTEM_SETTING_KEYS = ['registration_enabled', 'show_default_login_info', 'login_captcha_enabled', 'smtp_use_tls', 'smtp_use_ssl', 'runtime.is_exe_mode', 'account.face_verify_timeout_disable', 'proxy.enabled']
+const BOOLEAN_SYSTEM_SETTING_KEYS = [
+  'registration_enabled', 'user.recharge_registration_enabled', 'show_default_login_info',
+  'login_captcha_enabled', 'smtp_use_tls', 'smtp_use_ssl', 'runtime.is_exe_mode',
+  'account.face_verify_timeout_disable', 'proxy.enabled', 'distribution.pickup_link_enabled',
+  'withdraw.disabled',
+]
 
 export const LOGIN_BRANDING_UPDATED_EVENT = 'login-branding-updated'
 
@@ -391,26 +396,6 @@ export const getUserSetting = async (key: string): Promise<{ success: boolean; v
 // 更新用户设置
 export const updateUserSetting = async (key: string, value: string, description?: string): Promise<ApiResponse> => {
   return put(`/api/v1/user-settings/${key}`, { value, description })
-}
-
-export interface LocationChatRemoteTestResult {
-  success: boolean
-  message?: string
-  data?: {
-    status_code?: number
-    duration_ms?: number
-    protocol_version?: string
-  }
-}
-
-export const testLocationChatRemoteApi = async (
-  url: string,
-  secretKey: string,
-): Promise<LocationChatRemoteTestResult> => {
-  return post('/api/v1/user-settings/external-api/location-chat/test', {
-    url,
-    secret_key: secretKey,
-  })
 }
 
 // 一键创建对接卡密秘钥（后端调用外部密钥服务创建并自动保存到当前用户）

@@ -94,10 +94,14 @@ class UserAuthService:
         logger.info("登录锁定到期，当前请求惰性解锁: user_id={}", user.id)
         return True
 
-    def _require_login_allowed(self, user: User, now) -> None:
+    async def _disabled_login_message(self, user: User) -> str:
+        """返回当前服务的非启用账号提示；默认引导联系管理员。"""
+        return "账号已禁用，请联系管理员"
+
+    async def _require_login_allowed(self, user: User, now) -> None:
         """校验已锁读账号的状态和有效锁，仅抛业务拒绝，不修改账号字段。"""
         if user.status != UserStatus.ACTIVE:
-            raise UserAuthenticationRejected("账号已禁用，请联系管理员")
+            raise UserAuthenticationRejected(await self._disabled_login_message(user))
         message = self._lock_message(user, now)
         if message:
             raise UserAuthenticationRejected(message)
@@ -112,7 +116,7 @@ class UserAuthService:
         """
         current = await self._load_user_for_update(user)
         now = get_beijing_now_naive()
-        self._require_login_allowed(current, now)
+        await self._require_login_allowed(current, now)
         if self._clear_expired_lock(current, now):
             await self.session.flush()
         return current
@@ -141,7 +145,7 @@ class UserAuthService:
         try:
             current = await self._load_user_for_update(user)
             # 密码认证只读取当前状态；到期计数由入口锁检查或最终收尾惰性清除。
-            self._require_login_allowed(current, get_beijing_now_naive())
+            await self._require_login_allowed(current, get_beijing_now_naive())
         except UserAuthenticationRejected as exc:
             return None, str(exc)
         if not self._verify_user_password(current, password):
@@ -157,14 +161,19 @@ class UserAuthService:
         return await self._authenticate(email, password, by_email=True)
 
     async def record_login_failure(self, user: User) -> str:
-        """当前锁读原子累加一次连续失败；第五次锁三小时，已锁请求不延长锁。
+        """当前锁读仅为启用账号累加连续失败；第五次锁三小时，已有锁不延长。
 
         Args:
             user: 本次失败对应的已识别用户，三种登录方式必须共用此方法。
         Returns:
-            剩余机会或锁定提示；仅刷新，调用方与登录日志一起提交或回滚。
+            非启用账号返回禁用提示且不修改计数和锁；启用账号返回剩余机会或锁定提示。
+            仅刷新，调用方与登录日志一起提交或回滚。
         """
         current = await self._load_user_for_update(user)
+        if current.status != UserStatus.ACTIVE:
+            logger.info("非启用账号登录失败不累计连续失败次数，保留原账号状态: user_id={}, status={}",
+                        current.id, current.status)
+            return await self._disabled_login_message(current)
         now = get_beijing_now_naive()
         message = self._lock_message(current, now)
         if message:

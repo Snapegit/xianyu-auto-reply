@@ -12,11 +12,7 @@ class KeywordDetail(BaseModel):
     image_url: str | None = None
     item_title: str | None = None
     account_id: str | None = None  # 账号ID，查询全部账号时返回
-    location_name: str = ""
-    location_longitude: str = ""
-    location_latitude: str = ""
-    location_title: str = ""
-    location_subtitle: str = ""
+    owner_username: str | None = None  # 服务端按账号真实归属查询的用户名
 
 
 class KeywordTextPayload(BaseModel):
@@ -24,11 +20,6 @@ class KeywordTextPayload(BaseModel):
     reply: str | None = ""
     item_id: str | None = None
     type: str = "text"
-    location_name: str = ""
-    location_longitude: str = ""
-    location_latitude: str = ""
-    location_title: str = ""
-    location_subtitle: str = ""
 
 
 class KeywordTextUpdatePayload(BaseModel):
@@ -37,11 +28,6 @@ class KeywordTextUpdatePayload(BaseModel):
     reply: str | None = ""
     item_id: str | None = None
     type: str = "text"
-    location_name: str = ""
-    location_longitude: str = ""
-    location_latitude: str = ""
-    location_title: str = ""
-    location_subtitle: str = ""
 
 
 class KeywordTextList(BaseModel):

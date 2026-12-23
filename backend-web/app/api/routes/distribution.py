@@ -5,26 +5,35 @@
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import PlainTextResponse
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.core.config import get_settings
+from app.schemas.distribution_ids import DistributionId
 from common.models.dock_record import DockRecord
-from common.models.user import User
+from common.models.user import User, UserStatus
 from common.schemas.common import ApiResponse
 from common.utils.auth_scope import resolve_owner_scope
 from common.utils.security import generate_secret_key as _generate_secret_key
+from app.services.agent_order_query_service import AgentOrderQueryService
+from app.services.agent_order_query_service import resolve_agent_order_source as _resolve_agent_order_source
+from app.services.agent_pickup_settings import AGENT_PICKUP_DISABLED_MESSAGE, is_agent_pickup_enabled
 from app.services.card_service import CardService
+from app.services.dock_code_binding_service import bind_source_dock_code
 from app.services.dock_record_service import DockRecordService
-from app.services.fund_flow_service import FundFlowService
+from app.services.dock_lock_guard import require_supplier_unbind_allowed
+from app.services.fund_flow_service import FundFlowQueryError, FundFlowService
 from app.services.order_delivery_query_service import OrderDeliveryQueryService
 from app.services.pickup_service import PickupService
+from app.services.pickup_source_binding import get_pickup_link_binding_error
 
 from common.utils.time_utils import safe_isoformat
 router = APIRouter(tags=["分销管理"])
@@ -49,7 +58,7 @@ async def get_fund_flow_service(session: AsyncSession = Depends(deps.get_db_sess
 
 class DockRecordCreate(BaseModel):
     """创建对接记录请求"""
-    card_id: int  # 来源卡券ID
+    card_id: DistributionId  # 来源卡券ID
     dock_name: str  # 对接名称
     markup_amount: Optional[str] = None  # 加价金额
     remark: Optional[str] = None  # 备注
@@ -66,7 +75,7 @@ class DockRecordUpdate(BaseModel):
 
 class SubDockRecordCreate(BaseModel):
     """创建二级对接记录请求"""
-    parent_dock_id: int  # 上级对接记录ID
+    parent_dock_id: DistributionId  # 上级对接记录ID
     dock_name: str  # 对接名称
     markup_amount: Optional[str] = None  # 加价金额
     remark: Optional[str] = None  # 备注
@@ -118,13 +127,16 @@ async def create_dock_record(
     service: DockRecordService = Depends(get_dock_record_service),
 ) -> ApiResponse:
     """创建对接记录"""
-    record_id = await service.create_dock_record(
-        user_id=current_user.id,
-        card_id=data.card_id,
-        dock_name=data.dock_name,
-        markup_amount=data.markup_amount,
-        remark=data.remark,
-    )
+    try:
+        record_id = await service.create_dock_record(
+            user_id=current_user.id,
+            card_id=data.card_id,
+            dock_name=data.dock_name,
+            markup_amount=data.markup_amount,
+            remark=data.remark,
+        )
+    except ValueError as exc:
+        return ApiResponse(success=False, code=40001, message=str(exc), data=None)
     return ApiResponse(success=True, message="对接成功", data={"id": record_id})
 
 
@@ -167,7 +179,10 @@ async def delete_dock_record(
 ) -> ApiResponse:
     """删除对接记录"""
     _, is_admin = resolve_owner_scope(current_user)
-    success = await service.delete_dock_record(record_id, current_user.id, is_admin=is_admin)
+    try:
+        success = await service.delete_dock_record(record_id, current_user.id, is_admin=is_admin)
+    except ValueError as exc:
+        return ApiResponse(success=False, code=40001, message=str(exc))
     if not success:
         return ApiResponse(success=False, message="对接记录不存在或无权限")
     return ApiResponse(success=True, message="删除成功")
@@ -202,8 +217,9 @@ async def get_dock_records(
 
 @router.get("/dock-records/{record_id}/pickup-url", response_model=ApiResponse)
 async def get_pickup_url(
-    record_id: int,
+    record_id: DistributionId,
     request: Request,
+    response: Response,
     current_user: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> ApiResponse:
@@ -216,6 +232,14 @@ async def get_pickup_url(
     注意：提货校验以"对接记录归属人"的秘钥为准，因此管理员代为获取时，
     使用并按需生成该记录归属人的提货秘钥，保证生成的链接可正常提货。
     """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        if not await is_agent_pickup_enabled(session):
+            return ApiResponse(success=False, message=AGENT_PICKUP_DISABLED_MESSAGE)
+    except SQLAlchemyError as exc:
+        logger.opt(exception=exc).error("读取代理提货链接开关失败：dock_id={}", record_id)
+        return ApiResponse(success=False, code=50001, message="读取代理提货设置失败，请稍后重试")
+
     # 校验对接记录归属（管理员不限制归属）
     _, is_admin = resolve_owner_scope(current_user)
     record = await session.get(DockRecord, record_id)
@@ -231,6 +255,12 @@ async def get_pickup_url(
         key_owner = await session.get(User, record.user_id)
         if not key_owner:
             return ApiResponse(success=False, message="对接记录归属用户不存在")
+    if key_owner.status != UserStatus.ACTIVE:
+        return ApiResponse(success=False, message="对接记录归属账号已停用")
+
+    binding_error = await get_pickup_link_binding_error(session, record)
+    if binding_error:
+        return ApiResponse(success=False, code=40001, message=binding_error)
 
     # 获取或生成提货秘钥
     if not key_owner.secret_key:
@@ -271,7 +301,7 @@ async def pickup(
     """
     service = PickupService(session)
     result = await service.pickup(key.strip(), dock_id)
-    return PlainTextResponse(content=result.content, status_code=200)
+    return PlainTextResponse(content=result.content, status_code=200, headers={"Cache-Control": "no-store"})
 
 
 # ========== 订单发货内容查询（公开接口，免认证，支持 GET/POST） ==========
@@ -391,7 +421,7 @@ async def create_sub_dock_record(
         remark=data.remark,
     )
     if not result["success"]:
-        return ApiResponse(success=False, message=result["message"])
+        return ApiResponse(success=False, code=40001, message=result["message"])
     return ApiResponse(success=True, message=result["message"], data={"id": result["id"]})
 
 
@@ -509,24 +539,24 @@ async def get_sub_dealer_details(
 async def get_fund_flows(
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    flow_type: str = Query(default="", alias="type", description="流水类型：income/expense"),
+    flow_type: str = Query(default="", alias="type", description="收支类型：income/expense/fee"),
     username: str = Query(default="", description="用户名模糊筛选（仅管理员生效）"),
     description: str = Query(default="", max_length=500, description="流水描述模糊筛选"),
+    scene: str = Query(default="", max_length=64, description="流水类型：触发场景字典值"),
     current_user: User = Depends(deps.get_current_active_user),
     service: FundFlowService = Depends(get_fund_flow_service),
 ):
     """获取资金流水列表，支持按描述模糊筛选，管理员还可按用户名筛选"""
     user_id, is_admin = resolve_owner_scope(current_user)
-    result = await service.get_fund_flows_paginated(
-        user_id=user_id,
-        flow_type=flow_type,
-        # 用户名筛选仅对管理员生效，普通用户已被 user_id 限定为本人
-        username=username if is_admin else "",
-        description=description,
-        page=page,
-        page_size=page_size,
-    )
-    return result
+    try:
+        return await service.get_fund_flows_paginated(
+            user_id=user_id, flow_type=flow_type, scene=scene,
+            # 用户名筛选仅对管理员生效，普通用户已被 user_id 限定为本人
+            username=username if is_admin else "", description=description,
+            page=page, page_size=page_size,
+        )
+    except FundFlowQueryError as exc:
+        return ApiResponse(success=False, code=40001, message=str(exc), data=None)
 
 
 # ========== 货源管理（对接码绑定） ==========
@@ -572,49 +602,12 @@ async def bind_dock_code(
     current_user: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ):
-    """通过对接码绑定货源供应商"""
-    from sqlalchemy import select
-    from sqlalchemy.exc import IntegrityError
-    from common.models.dock_code_binding import DockCodeBinding
-    from common.models.user import User as UserModel
-
-    code = data.dock_code.strip().upper()
-    if not code:
-        return ApiResponse(success=False, message="对接码不能为空")
-
-    # 查找对接码对应的用户
-    stmt = select(UserModel).where(UserModel.dock_code == code)
-    result = await session.execute(stmt)
-    target_user = result.scalar_one_or_none()
-    if not target_user:
-        return ApiResponse(success=False, message="对接码无效，未找到对应的供应商")
-
-    if target_user.id == current_user.id:
-        return ApiResponse(success=False, message="不能绑定自己的对接码")
-
-    # 检查是否已绑定
-    check_stmt = select(DockCodeBinding).where(
-        DockCodeBinding.user_id == current_user.id,
-        DockCodeBinding.target_user_id == target_user.id,
-    )
-    existing = await session.execute(check_stmt)
-    if existing.scalar_one_or_none():
-        return ApiResponse(success=False, message="已绑定该供应商的对接码")
-
-    # 创建绑定
-    binding = DockCodeBinding(
-        user_id=current_user.id,
-        dock_code=code,
-        target_user_id=target_user.id,
-    )
-    session.add(binding)
+    """通过当前对接码绑定供应商，或续绑已有失效的绑定。"""
     try:
-        await session.commit()
-    except IntegrityError:
-        await session.rollback()
-        return ApiResponse(success=False, message="绑定失败，可能已绑定该供应商")
-
-    return ApiResponse(success=True, message=f"已成功绑定供应商 {target_user.username}")
+        message = await bind_source_dock_code(session, current_user.id, data.dock_code)
+    except ValueError as exc:
+        return ApiResponse(success=False, code=40001, message=str(exc))
+    return ApiResponse(success=True, message=message)
 
 
 @router.delete("/source-bindings/{binding_id}", response_model=ApiResponse)
@@ -640,6 +633,10 @@ async def unbind_dock_code(
         return ApiResponse(success=False, message="绑定记录不存在")
 
     target_user_id = binding.target_user_id
+    try:
+        await require_supplier_unbind_allowed(session, target_user_id, dealer_id=current_user.id)
+    except ValueError as exc:
+        return ApiResponse(success=False, code=40001, message=str(exc))
 
     # 查出当前用户对接该供应商卡券的所有一级对接记录ID
     level1_ids_stmt = (
@@ -650,6 +647,7 @@ async def unbind_dock_code(
             DockRecord.level == 1,
             Card.user_id == target_user_id,
         )
+        .with_for_update()
     )
     level1_result = await session.execute(level1_ids_stmt)
     level1_ids = [row[0] for row in level1_result.all()]
@@ -722,238 +720,36 @@ async def get_bound_to_me(
 # ========== 代理订单 ==========
 
 
-async def _paginate_agent_orders(
-    session: AsyncSession,
-    base_where,
-    page: int,
-    page_size: int,
-    *,
-    extra_select=(),
-    extra_joins=(),
-):
-    """代理订单分页查询的通用逻辑。
-
-    功能：
-    1. 基于 ``base_where`` 统计 AgentOrder 总数并计算总页数
-    2. 关联 DockRecord / Card 取出 dock_name 与 card_name
-    3. 调用方可通过 ``extra_select`` / ``extra_joins`` 追加更多字段与 join
-
-    参数：
-    - ``session`` : 异步数据库会话
-    - ``base_where`` : 基础 where 条件列表（is_admin / user_id / upstream_user_id / status）
-    - ``page`` / ``page_size`` : 分页参数
-    - ``extra_select`` : 额外要在 SELECT 中查询的列表达式，按顺序追加
-    - ``extra_joins`` : 形如 ``[(target, on_clause), ...]`` 的额外外连接
-
-    返回：
-    - ``rows`` : 每行结构为 ``(AgentOrder, dock_name, card_name, *extra_select)``
-    - ``total`` : 满足 where 的总数
-    - ``total_pages`` : 总页数
-    """
-    from sqlalchemy import select, func
-    from common.models.agent_order import AgentOrder
-    from common.models.dock_record import DockRecord
-    from common.models.card import Card
-
-    count_stmt = select(func.count(AgentOrder.id))
-    if base_where:
-        count_stmt = count_stmt.where(*base_where)
-    total = (await session.execute(count_stmt)).scalar() or 0
-    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-
-    select_columns = [AgentOrder, DockRecord.dock_name, Card.name.label("card_name"), *extra_select]
-    stmt = (
-        select(*select_columns)
-        .outerjoin(DockRecord, DockRecord.id == AgentOrder.dock_record_id)
-        .outerjoin(Card, Card.id == AgentOrder.card_id)
-    )
-    for target, on_clause in extra_joins:
-        stmt = stmt.outerjoin(target, on_clause)
-    if base_where:
-        stmt = stmt.where(*base_where)
-    stmt = (
-        stmt.order_by(AgentOrder.created_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    )
-    rows = (await session.execute(stmt)).all()
-    return rows, total, total_pages
-
-
-def _serialize_agent_order_common(
-    order,
-    dock_name,
-    card_name,
-    *,
-    extra_after_owner: dict | None = None,
-    extra_at_end: dict | None = None,
-) -> dict:
-    """两个代理订单接口共用的字段序列化。
-
-    为保持与原版返回 JSON 完全一致的字段顺序：
-    - 通用前缀（id 到 owner_user_id）写在前面
-    - ``extra_after_owner`` 紧跟 owner_user_id 之后（用于 upstream 的 dealer / upstream 信息）
-    - 通用后缀（delivery_content / buyer_id / status / source / created_at）
-    - ``extra_at_end`` 写在最末尾（用于 my 的 user_id / user_name）
-    """
-    item: dict = {
-        "id": order.id,
-        "order_no": order.order_no,
-        "item_id": order.item_id,
-        "card_id": order.card_id,
-        "card_name": card_name,
-        "dock_record_id": order.dock_record_id,
-        "dock_name": dock_name,
-        "dock_level": order.dock_level,
-        "sale_price": order.sale_price,
-        "dock_price": order.dock_price,
-        "card_price": order.card_price or '0',
-        "level2_cost": order.level2_cost or '0',
-        "profit": order.profit,
-        "fee_amount": order.fee_amount or '0',
-        "fee_payer": order.fee_payer,
-        "owner_user_id": order.owner_user_id,
-    }
-    if extra_after_owner:
-        item.update(extra_after_owner)
-    item["delivery_content"] = order.delivery_content
-    item["buyer_id"] = order.buyer_id
-    item["status"] = order.status
-    item["source"] = _resolve_agent_order_source(order.order_no)
-    item["created_at"] = safe_isoformat(order.created_at)
-    if extra_at_end:
-        item.update(extra_at_end)
-    return item
-
-
-def _resolve_agent_order_source(order_no: str | None) -> str:
-    """根据订单号判断代理订单来源
-
-    提货接口使用 PICKUP 前缀的虚拟订单号，其余为闲鱼订单发货产生。
-
-    Returns:
-        'pickup'-提货，'order'-闲鱼订单
-    """
-    if order_no and str(order_no).startswith('PICKUP'):
-        return 'pickup'
-    return 'order'
-
-
-def _build_agent_orders_response(data, total: int, page: int, page_size: int, total_pages: int) -> dict:
-    """两个代理订单接口共用的响应包装。"""
-    return {
-        "success": True,
-        "data": {
-            "list": data,
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-            "total_pages": total_pages,
-        },
-    }
-
-
-@router.get("/agent-orders/my")
+@router.get("/agent-orders/my", response_model=ApiResponse)
 async def get_my_agent_orders(
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     status: str = Query(default="", description="状态筛选：delivered/settled/failed"),
     current_user: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
-):
-    """获取我的代理订单（我作为分销商发出的订单）
-    管理员返回所有订单，普通用户返回自己的订单
-    """
-    from common.models.agent_order import AgentOrder
-    from common.models.user import User as UserModel
-
-    # 管理员查看全部，普通用户只看自己
-    _, is_admin = resolve_owner_scope(current_user)
-    base_where = []
-    if not is_admin:
-        base_where.append(AgentOrder.user_id == current_user.id)
-    if status:
-        base_where.append(AgentOrder.status == status)
-
-    rows, total, total_pages = await _paginate_agent_orders(
-        session,
-        base_where,
-        page,
-        page_size,
-        extra_select=[UserModel.username.label("user_name")],
-        extra_joins=[(UserModel, UserModel.id == AgentOrder.user_id)],
+    *,
+    order_no: Annotated[str, Query(description="完整订单号，最多 64 个字符，空值不筛选")] = "",
+) -> ApiResponse:
+    """分页查询自己作为发起方的代理订单，管理员可查看全部。"""
+    return await AgentOrderQueryService(session).list_orders(
+        current_user, upstream=False, page=page, page_size=page_size, status=status, order_no=order_no,
     )
 
-    data = []
-    for order, dock_name, card_name, user_name in rows:
-        item = _serialize_agent_order_common(
-            order,
-            dock_name,
-            card_name,
-            extra_at_end={"user_id": order.user_id, "user_name": user_name},
-        )
-        data.append(item)
 
-    return _build_agent_orders_response(data, total, page, page_size, total_pages)
-
-
-@router.get("/agent-orders/upstream")
+@router.get("/agent-orders/upstream", response_model=ApiResponse)
 async def get_upstream_agent_orders(
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     status: str = Query(default="", description="状态筛选：delivered/settled/failed"),
     current_user: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
-):
-    """获取代理我的订单（别人使用我的卡券发货产生的订单）
-    管理员返回所有订单，普通用户返回自己作为上游的订单
-    """
-    from common.models.agent_order import AgentOrder
-    from common.models.user import User as UserModel
-
-    # 管理员查看全部，普通用户只看自己作为上游的
-    _, is_admin = resolve_owner_scope(current_user)
-    base_where = []
-    if not is_admin:
-        base_where.append(AgentOrder.upstream_user_id == current_user.id)
-    if status:
-        base_where.append(AgentOrder.status == status)
-
-    # 关联用户表两次：分销商(dealer) 和上游用户(upstream)
-    DealerUser = UserModel.__table__.alias("dealer_user")
-    UpstreamUser = UserModel.__table__.alias("upstream_user")
-
-    rows, total, total_pages = await _paginate_agent_orders(
-        session,
-        base_where,
-        page,
-        page_size,
-        extra_select=[
-            DealerUser.c.username.label("dealer_name"),
-            UpstreamUser.c.username.label("upstream_name"),
-        ],
-        extra_joins=[
-            (DealerUser, DealerUser.c.id == AgentOrder.user_id),
-            (UpstreamUser, UpstreamUser.c.id == AgentOrder.upstream_user_id),
-        ],
+    *,
+    order_no: Annotated[str, Query(description="完整订单号，最多 64 个字符，空值不筛选")] = "",
+) -> ApiResponse:
+    """分页查询自己作为上游的代理订单，管理员可查看全部。"""
+    return await AgentOrderQueryService(session).list_orders(
+        current_user, upstream=True, page=page, page_size=page_size, status=status, order_no=order_no,
     )
-
-    data = []
-    for order, dock_name, card_name, dealer_name, upstream_name in rows:
-        item = _serialize_agent_order_common(
-            order,
-            dock_name,
-            card_name,
-            extra_after_owner={
-                "dealer_user_id": order.user_id,
-                "dealer_name": dealer_name,
-                "upstream_user_id": order.upstream_user_id,
-                "upstream_name": upstream_name,
-            },
-        )
-        data.append(item)
-
-    return _build_agent_orders_response(data, total, page, page_size, total_pages)
 
 
 @router.get("/agent-orders/detail/{order_id}")
@@ -1066,6 +862,10 @@ async def remove_bound_user(
         return ApiResponse(success=False, message="记录不存在")
 
     distributor_user_id = binding.user_id
+    try:
+        await require_supplier_unbind_allowed(session, current_user.id, dealer_id=distributor_user_id)
+    except ValueError as exc:
+        return ApiResponse(success=False, code=40001, message=str(exc))
 
     # 查出该分销商对接当前供应商卡券的所有一级对接记录ID
     level1_ids_stmt = (
@@ -1076,6 +876,7 @@ async def remove_bound_user(
             DockRecord.level == 1,
             Card.user_id == current_user.id,
         )
+        .with_for_update()
     )
     level1_result = await session.execute(level1_ids_stmt)
     level1_ids = [row[0] for row in level1_result.all()]

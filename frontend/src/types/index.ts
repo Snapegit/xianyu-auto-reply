@@ -93,16 +93,12 @@ export interface Keyword {
   id?: string
   cookie_id?: string
   account_id?: string  // 查询全部账号时返回
+  owner_username?: string | null  // 账号真实所属用户名，缺失时不推测
   keyword: string
   reply: string
   item_id?: string      // 绑定的商品ID，空表示通用关键词
-  type?: 'text' | 'image' | 'external_contact' | 'item' | 'normal'  // 关键词类型
+  type?: 'text' | 'image' | 'item' | 'normal'  // 关键词类型
   image_url?: string    // 图片类型关键词的图片URL
-  location_name?: string
-  location_longitude?: string
-  location_latitude?: string
-  location_title?: string
-  location_subtitle?: string
   created_at?: string
   updated_at?: string
 }
@@ -285,6 +281,8 @@ export interface SystemSettings {
   'runtime.is_exe_mode'?: boolean
   default_reply?: string
   registration_enabled?: boolean
+  'user.recharge_registration_enabled'?: boolean
+  'user.recharge_registration_amount'?: string
   show_default_login_info?: boolean
   login_captcha_enabled?: boolean
   'disclaimer.title'?: string
@@ -313,6 +311,7 @@ export interface SystemSettings {
   // 模块设置
   'distribution.fee_type'?: string  // fixed-固定金额, percent-百分比
   'distribution.fee_rate'?: string
+  'distribution.pickup_link_enabled'?: boolean
   // 支付宝配置
   'alipay.app_id'?: string
   'alipay.private_key'?: string
@@ -328,8 +327,10 @@ export interface SystemSettings {
   'zzcode.return_url'?: string
   'zzcode.pay_types'?: string
   // 提现配置
+  'withdraw.disabled'?: boolean
   'withdraw.notify_email'?: string
   'withdraw.min_amount'?: string
+  'withdraw.fee_rate'?: string
   // 日志配置
   'log.retention_days'?: string
   // 账号安全设置

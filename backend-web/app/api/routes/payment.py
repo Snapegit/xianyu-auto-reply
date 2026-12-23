@@ -9,11 +9,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import Annotated, Any, Dict
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import UUID4, BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -37,6 +37,8 @@ class RechargeRequest(BaseModel):
 class WithdrawRequest(BaseModel):
     """提现请求"""
     amount: str = Field(..., description="提现金额，例如：10.00")
+    expected_fee_rate: str | None = Field(default=None, max_length=120, description="用户确认的手续费百分比；旧客户端可省略")
+    request_id: UUID4 | None = Field(default=None, description="本次提现确认的请求编号；旧客户端可省略")
 
 
 @router.post("/recharge")
@@ -160,6 +162,29 @@ async def get_recharge_status(
     return {"success": True, "code": 200, "message": "查询成功", "data": result}
 
 
+@router.get("/withdraw/options", response_model=ApiResponse)
+async def get_withdraw_options(
+    response: Response,
+    current_user: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> Dict[str, Any]:
+    """点击提现时读取当前限制，不缓存开关状态。"""
+    response.headers["Cache-Control"] = "no-store"
+    return await SettlementService(session).get_withdraw_options()
+
+
+@router.get("/withdraw/preview", response_model=ApiResponse)
+async def get_withdraw_preview(
+    response: Response,
+    amount: Annotated[str, Query(max_length=120, description="待确认的提现金额")],
+    current_user: Annotated[User, Depends(deps.get_current_active_user)],
+    session: Annotated[AsyncSession, Depends(deps.get_db_session)],
+) -> dict[str, Any]:
+    """已登录用户读取展示金额；实际到账金额由后端按当前手续费计算。"""
+    response.headers["Cache-Control"] = "no-store"
+    return await SettlementService(session).get_withdraw_preview(amount)
+
+
 @router.post("/withdraw", response_model=ApiResponse)
 async def create_withdraw(
     payload: WithdrawRequest,
@@ -168,7 +193,10 @@ async def create_withdraw(
 ) -> Dict[str, Any]:
     """创建提现申请记录，状态为待审核"""
     service = SettlementService(session)
-    return await service.create_withdraw_record(current_user.id, payload.amount)
+    return await service.create_withdraw_record(
+        current_user.id, payload.amount, payload.expected_fee_rate,
+        request_id=str(payload.request_id) if payload.request_id is not None else None,
+    )
 
 
 @router.get("/settlement-records")
